@@ -166,6 +166,59 @@ function isRetryableError(e) {
 }
 
 
+// One JSON answer from Gemini, same shape as callOpenAIJson.
+async function callGeminiJson(system, userPrompt, opts) {
+  const options = opts || {};
+  const timeoutMs = options.timeoutMs || 15000;
+  const temperature = options.temperature == null ? 0.2 : options.temperature;
+  const url = 'https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(MODEL) + ':generateContent';
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), timeoutMs);
+  try {
+    const r = await fetch(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-goog-api-key': GEMINI_API_KEY },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: system }] },
+        contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
+        generationConfig: {
+          temperature: temperature,
+          responseMimeType: 'application/json',
+          maxOutputTokens: 2048,
+        },
+      }),
+      signal: ac.signal,
+    });
+    const text = await r.text();
+    if (!r.ok) {
+      const err = new Error('gemini_' + r.status);
+      err.detail = text.slice(0, 400);
+      throw err;
+    }
+    const data = JSON.parse(text);
+    const cand = (data.candidates || [])[0];
+    const out = cand && cand.content && cand.content.parts ? cand.content.parts.map((x) => x.text || '').join('') : '';
+    if (!out) throw new Error('empty_response');
+    return JSON.parse(String(out).replace(/```json|```/g, '').trim());
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Gemini first, Groq when Gemini is missing, rate limited or broken. Returns { data, via }.
+async function callAIJson(system, userPrompt, opts) {
+  if (GEMINI_API_KEY) {
+    try {
+      const data = await callGeminiJson(system, userPrompt, opts);
+      return { data: data, via: 'gemini' };
+    } catch (e) {
+      if (!OPENAI_API_KEY) throw e;
+    }
+  }
+  const data = await callOpenAIJson(system, userPrompt, opts);
+  return { data: data, via: 'groq' };
+}
+
 // One JSON answer from the model with a hard timeout, the same retry ladder and fallback model.
 async function callOpenAIJson(system, userPrompt, opts) {
   const options = opts || {};
@@ -252,6 +305,20 @@ async function generateOpenAI(prompt, sourceText) {
     }
   }
   throw lastErr;
+}
+
+// Quiz generation: Gemini first, Groq when Gemini is missing or fails. Returns { data, via }.
+async function generateQuiz(prompt, sourceText, parts) {
+  if (GEMINI_API_KEY) {
+    try {
+      const data = await withRetry(() => callGemini(parts));
+      return { data: data, via: 'gemini' };
+    } catch (e) {
+      if (!OPENAI_API_KEY) throw e;
+    }
+  }
+  const data = await generateOpenAI(prompt, sourceText);
+  return { data: data, via: 'groq' };
 }
 
 // ---------- quiz cache (7 days, shared across devices) ----------
@@ -819,12 +886,15 @@ async function handlePlanSuggest(req, res) {
   ].join('\n');
 
   let parsed;
+  let via = 'gemini';
   try {
-    parsed = await callOpenAIJson(
+    const ai = await callAIJson(
       'You only move blocks that already exist in the plan. Reply with JSON only.',
       prompt,
       { timeoutMs: 15000, temperature: 0.2 }
     );
+    parsed = ai.data;
+    via = ai.via;
   } catch (e) {
     const msg = String((e && e.message) || '');
     if (msg === 'empty_response' || msg === 'bad_shape') return json(res, 502, { ok: false, error: 'ai_unreadable' });
@@ -854,7 +924,7 @@ async function handlePlanSuggest(req, res) {
       why: String((s && s.why) || '').slice(0, 200),
     });
   }
-  return json(res, 200, { ok: true, suggestions: suggestions, dropped: dropped });
+  return json(res, 200, { ok: true, suggestions: suggestions, dropped: dropped, provider: via });
 }
 
 /**
@@ -884,12 +954,15 @@ async function handleAnalysis(req, res) {
   ].join('\n');
 
   let parsed;
+  let via = 'gemini';
   try {
-    parsed = await callOpenAIJson(
+    const ai = await callAIJson(
       'You give one focus, one reason and one step. Nothing else. Reply with JSON only.',
       prompt,
       { timeoutMs: 15000, temperature: 0.3 }
     );
+    parsed = ai.data;
+    via = ai.via;
   } catch (e) {
     const msg = String((e && e.message) || '');
     if (msg === 'empty_response') return json(res, 502, { ok: false, error: 'ai_unreadable' });
@@ -900,7 +973,7 @@ async function handleAnalysis(req, res) {
     ? parsed.lines.slice(0, 4).map((x) => String(x == null ? '' : x).trim().slice(0, 160)).filter((x) => x.length > 0)
     : [];
   if (!lines.length) return json(res, 502, { ok: false, error: 'ai_empty' });
-  return json(res, 200, { ok: true, lines: lines });
+  return json(res, 200, { ok: true, lines: lines, provider: via });
 }
 
 async function handleMessages(req, res, url) {
@@ -1335,9 +1408,11 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, {
         ok: true,
         service: 'quiz-api',
-        provider: PROVIDER,
-        model: PROVIDER === 'openai' ? OPENAI_MODEL : MODEL,
-        key_configured: PROVIDER === 'openai' ? Boolean(OPENAI_API_KEY) : Boolean(GEMINI_API_KEY),
+        provider: GEMINI_API_KEY ? 'gemini' : 'openai',
+        fallback_provider: OPENAI_API_KEY ? 'groq' : null,
+        model: GEMINI_API_KEY ? MODEL : OPENAI_MODEL,
+        fallback_model: OPENAI_API_KEY ? OPENAI_MODEL : null,
+        key_configured: Boolean(GEMINI_API_KEY) || Boolean(OPENAI_API_KEY),
         database_configured: Boolean(DATABASE_URL),
         usage: 'POST /api/quiz {text} or {file:{mime,base64}} + optional count, lang, difficulty; accounts: /api/auth/signup {email,password,username}, /api/auth/login, /api/auth/username, /api/users/search?q=, /api/friends, /api/messages; planner: POST /api/plan {tasks, free_days, classes, hours_per_day}, POST /api/plan/suggest {plan, preferences}; classes: GET/POST/DELETE /api/classes; analysis: POST /api/analysis',
       });
@@ -1388,7 +1463,7 @@ const server = http.createServer(async (req, res) => {
       if (APP_KEY && req.headers['x-api-key'] !== APP_KEY) {
         return json(res, 401, { ok: false, error: 'unauthorized' });
       }
-      if (PROVIDER === 'openai' ? !OPENAI_API_KEY : !GEMINI_API_KEY) {
+      if (!GEMINI_API_KEY && !OPENAI_API_KEY) {
         return json(res, 503, { ok: false, error: 'server_missing_api_key', provider: PROVIDER });
       }
       let body;
@@ -1477,9 +1552,8 @@ const server = http.createServer(async (req, res) => {
         if (sources.length > 1) {
           prompt += '\n\nThere are ' + sources.length + ' documents. Cover all of them, but do not repeat the same question twice.';
         }
-        const result = await withRetry(() => PROVIDER === 'openai'
-          ? generateOpenAI(prompt, combined)
-          : callGemini([{ text: prompt }, { text: '--- SOURCE START ---\n' + combined.slice(0, 300000) + '\n--- SOURCE END ---' }]));
+        const gen = await generateQuiz(prompt, combined, [{ text: prompt }, { text: '--- SOURCE START ---\n' + combined.slice(0, 300000) + '\n--- SOURCE END ---' }]);
+        const result = gen.data;
         const questions = result.questions.slice(0, count).map((item, i) => ({
           id: i + 1,
           q: String(item.q || '').trim(),
@@ -1491,8 +1565,8 @@ const server = http.createServer(async (req, res) => {
           ok: true,
           title: result.title || body.title || 'Quiz',
           count: questions.length,
-          model: PROVIDER === 'openai' ? OPENAI_MODEL : MODEL,
-          provider: PROVIDER,
+          model: gen.via === 'gemini' ? MODEL : OPENAI_MODEL,
+          provider: gen.via,
           ms: Date.now() - started,
           chars: totalChars,
           files: sources.map((s) => ({ kind: s.kind, name: s.name, chars: s.chars })),
@@ -1512,7 +1586,7 @@ const server = http.createServer(async (req, res) => {
       if (APP_KEY && req.headers['x-api-key'] !== APP_KEY) {
         return json(res, 401, { ok: false, error: 'unauthorized' });
       }
-      if (PROVIDER === 'openai' ? !OPENAI_API_KEY : !GEMINI_API_KEY) {
+      if (!GEMINI_API_KEY && !OPENAI_API_KEY) {
         return json(res, 503, { ok: false, error: 'server_missing_api_key', provider: PROVIDER });
       }
       let body;
@@ -1552,9 +1626,8 @@ const server = http.createServer(async (req, res) => {
         return json(res, 200, Object.assign({}, cachedHit, { cached: true, ms: Date.now() - started }));
       }
       try {
-        const result = await withRetry(() => PROVIDER === 'openai'
-          ? generateOpenAI(buildPrompt({ count: count, lang: lang, difficulty: difficulty, hasFile: false }), hasFile ? '' : text)
-          : callGemini(parts));
+        const gen = await generateQuiz(buildPrompt({ count: count, lang: lang, difficulty: difficulty, hasFile: false }), hasFile ? '' : text, parts);
+        const result = gen.data;
         const questions = result.questions.slice(0, count).map((q, i) => ({
           id: i + 1,
           q: String(q.q || '').trim(),
@@ -1566,8 +1639,8 @@ const server = http.createServer(async (req, res) => {
           ok: true,
           title: result.title || body.title || 'Quiz',
           count: questions.length,
-          model: PROVIDER === 'openai' ? OPENAI_MODEL : MODEL,
-          provider: PROVIDER,
+          model: gen.via === 'gemini' ? MODEL : OPENAI_MODEL,
+          provider: gen.via,
           ms: Date.now() - started,
           questions: questions,
         };
