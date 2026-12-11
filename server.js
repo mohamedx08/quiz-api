@@ -363,6 +363,22 @@ async function ensureSchema() {
     created_at timestamptz NOT NULL DEFAULT now()
   )`);
   await db().query(`CREATE INDEX IF NOT EXISTS messages_pair_idx ON messages (from_id, to_id, id)`);
+  // newest-first reads for the conversation list, without a sort on every page
+  await db().query(`CREATE INDEX IF NOT EXISTS messages_pair_id_desc_idx ON messages (from_id, to_id, id DESC)`);
+  // his timetable lives on the server too, so the same week shows on any phone
+  await db().query(`CREATE TABLE IF NOT EXISTS classes (
+    id bigserial PRIMARY KEY,
+    user_id bigint NOT NULL,
+    uid text NOT NULL,
+    day text NOT NULL,
+    time text NOT NULL DEFAULT '',
+    subject text NOT NULL,
+    room text NOT NULL DEFAULT '',
+    deleted boolean NOT NULL DEFAULT false,
+    updated_at timestamptz NOT NULL DEFAULT now()
+  )`);
+  await db().query(`CREATE UNIQUE INDEX IF NOT EXISTS classes_user_uid_idx ON classes (user_id, uid)`);
+  await db().query(`CREATE INDEX IF NOT EXISTS classes_user_updated_idx ON classes (user_id, updated_at)`);
   schemaReady = true;
 }
 
@@ -593,6 +609,143 @@ async function handleFriends(req, res) {
     [me.id, other.id]
   );
   return json(res, 200, { ok: true, friend: other.username });
+}
+
+/**
+ * His classes, on the server, page by page.
+ *   GET  /api/classes?since=<iso>&limit=100&offset=0   -> the rows changed after `since`
+ *   POST /api/classes {classes:[{uid,day,time,subject,room,deleted,updated_at}]}  -> upsert a batch
+ * Every row carries `uid` from the phone, so an edit made offline wins when it comes back.
+ */
+async function handleClasses(req, res, url) {
+  const me = await requireUser(req, res);
+  if (!me) return;
+
+  if (req.method === 'GET') {
+    const since = String(url.searchParams.get('since') || '').trim();
+    const limit = Math.min(Math.max(Number(url.searchParams.get('limit') || 100) || 100, 1), 200);
+    const offset = Math.max(Number(url.searchParams.get('offset') || 0) || 0, 0);
+    const params = [me.id];
+    let where = 'user_id = $1';
+    if (since) {
+      params.push(since);
+      where += ` AND updated_at > $${params.length}`;
+    }
+    params.push(limit + 1, offset);
+    const rows = await db().query(
+      `SELECT uid, day, time, subject, room, deleted, updated_at
+       FROM classes WHERE ${where}
+       ORDER BY updated_at ASC
+       LIMIT $${params.length - 1} OFFSET $${params.length}`,
+      params
+    );
+    const hasMore = rows.rows.length > limit;
+    return json(res, 200, {
+      ok: true,
+      classes: rows.rows.slice(0, limit).map((r) => ({
+        uid: r.uid,
+        day: r.day,
+        time: r.time,
+        subject: r.subject,
+        room: r.room,
+        deleted: r.deleted,
+        updated_at: r.updated_at,
+      })),
+      has_more: hasMore,
+      next_offset: hasMore ? offset + limit : null,
+    });
+  }
+
+  if (req.method === 'DELETE') {
+    const body = await readJson(req, res);
+    if (!body) return;
+    const uid = String(body.uid || '').trim();
+    if (!uid) return json(res, 400, { ok: false, error: 'need_uid' });
+    await db().query(
+      'UPDATE classes SET deleted = true, updated_at = now() WHERE user_id = $1 AND uid = $2',
+      [me.id, uid]
+    );
+    return json(res, 200, { ok: true });
+  }
+
+  const body = await readJson(req, res);
+  if (!body) return;
+  const list = Array.isArray(body.classes) ? body.classes : null;
+  if (!list) return json(res, 400, { ok: false, error: 'need_classes' });
+  if (list.length > 200) return json(res, 400, { ok: false, error: 'batch_too_large', max: 200 });
+  let saved = 0;
+  for (const c of list) {
+    const uid = String(c.uid || '').trim();
+    const subject = String(c.subject || '').trim();
+    if (!uid || !subject) continue;
+    await db().query(
+      `INSERT INTO classes (user_id, uid, day, time, subject, room, deleted, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, COALESCE($8::timestamptz, now()))
+       ON CONFLICT (user_id, uid) DO UPDATE SET
+         day = EXCLUDED.day, time = EXCLUDED.time, subject = EXCLUDED.subject,
+         room = EXCLUDED.room, deleted = EXCLUDED.deleted, updated_at = EXCLUDED.updated_at
+       WHERE EXCLUDED.updated_at >= classes.updated_at`,
+      [me.id, uid, String(c.day || 'Mon'), String(c.time || ''), subject,
+       String(c.room || ''), Boolean(c.deleted), c.updated_at || null]
+    );
+    saved++;
+  }
+  return json(res, 200, { ok: true, saved });
+}
+
+/**
+ * The AI layer over the fixed planner. The fixed plan stays the truth: this only says what it
+ * would move and why, and the app shows each change for him to accept or drop.
+ * Groq only (OPENAI_* env vars). No key -> 503 no_ai, and the app keeps the plain plan.
+ */
+async function handlePlanSuggest(req, res) {
+  const me = await requireUser(req, res);
+  if (!me) return;
+  if (!OPENAI_API_KEY) return json(res, 503, { ok: false, error: 'no_ai' });
+  const body = await readJson(req, res);
+  if (!body) return;
+  const plan = Array.isArray(body.plan) ? body.plan : [];
+  if (!plan.length) return json(res, 400, { ok: false, error: 'need_plan' });
+  const prefs = String(body.preferences || '').slice(0, 800);
+
+  const prompt = [
+    'You adjust a study plan. You never add or remove blocks, you only move or swap them.',
+    'Answer with JSON only: {"suggestions":[{"from":{"day":"Mon","start":"18:00"},"to":{"day":"Tue","start":"17:00"},"why":"short reason"}]}',
+    'At most 4 suggestions. If nothing should move, answer {"suggestions":[]}.',
+    'His own words about how he studies: ' + (prefs || 'none'),
+    'The plan: ' + JSON.stringify(plan).slice(0, 6000),
+  ].join('\n');
+
+  try {
+    const r = await fetch(OPENAI_BASE_URL.replace(/\/$/, '') + '/chat/completions', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer ' + OPENAI_API_KEY,
+      },
+      body: JSON.stringify({
+        model: OPENAI_MODEL || OPENAI_FALLBACK_MODEL,
+        temperature: 0.2,
+        messages: [
+          { role: 'system', content: 'You only move blocks that already exist in the plan.' },
+          { role: 'user', content: prompt },
+        ],
+      }),
+    });
+    if (!r.ok) return json(res, 502, { ok: false, error: 'ai_failed', status: r.status });
+    const data = await r.json();
+    const text = (((data.choices || [])[0] || {}).message || {}).content || '{}';
+    let parsed = {};
+    try {
+      parsed = JSON.parse(String(text).replace(/```json|```/g, '').trim());
+    } catch (e) {
+      return json(res, 502, { ok: false, error: 'ai_unreadable' });
+    }
+    const list = Array.isArray(parsed.suggestions) ? parsed.suggestions.slice(0, 4) : [];
+    return json(res, 200, { ok: true, suggestions: list });
+  } catch (e) {
+    return json(res, 502, { ok: false, error: 'ai_unreachable' });
+  }
 }
 
 async function handleMessages(req, res, url) {
@@ -1031,7 +1184,7 @@ const server = http.createServer(async (req, res) => {
         model: PROVIDER === 'openai' ? OPENAI_MODEL : MODEL,
         key_configured: PROVIDER === 'openai' ? Boolean(OPENAI_API_KEY) : Boolean(GEMINI_API_KEY),
         database_configured: Boolean(DATABASE_URL),
-        usage: 'POST /api/quiz {text} or {file:{mime,base64}} + optional count, lang, difficulty; accounts: /api/auth/signup {email,password,username}, /api/auth/login, /api/auth/username, /api/users/search?q=, /api/friends, /api/messages; planner: POST /api/plan {tasks, free_days, classes, hours_per_day}',
+        usage: 'POST /api/quiz {text} or {file:{mime,base64}} + optional count, lang, difficulty; accounts: /api/auth/signup {email,password,username}, /api/auth/login, /api/auth/username, /api/users/search?q=, /api/friends, /api/messages; planner: POST /api/plan {tasks, free_days, classes, hours_per_day}, POST /api/plan/suggest {plan, preferences}; classes: GET/POST/DELETE /api/classes',
       });
     }
 
@@ -1061,6 +1214,15 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'POST' && url.pathname === '/api/plan') {
       return await handlePlan(req, res);
+    }
+
+    if ((req.method === 'GET' || req.method === 'POST' || req.method === 'DELETE')
+        && url.pathname === '/api/classes') {
+      return await handleClasses(req, res, url);
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/plan/suggest') {
+      return await handlePlanSuggest(req, res);
     }
 
     if (req.method === 'POST' && url.pathname === '/api/quiz-pdf') {
