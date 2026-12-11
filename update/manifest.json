@@ -1,6 +1,6 @@
 {
-  "versionCode": 14,
-  "versionName": "2.3",
+  "versionCode": 15,
+  "versionName": "2.4",
   "apkUrl": "https://github.com/mohamedx08/quiz-api/releases/latest/download/StudyTime.apk",
-  "notes": "Three quizzes per lecture|Long-press exit fixed|Calmer type and spacing"
+  "notes": "Gemini tab is now full screen|Three quizzes per lecture|Long-press exit fixed|Calmer type and spacing"
 }
