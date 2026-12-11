@@ -664,6 +664,20 @@ const DAY_END_MIN = 22 * 60;
 const FREE_START_MIN = 16 * 60;
 const EARLIEST_START_MIN = 9 * 60;
 const PLAN_HORIZON_DAYS = 7;
+const DEFAULT_FREE_DAYS = ['fri', 'sat', 'sun'];
+// Mohamed's standing study rules (memory: study-explanations.md, weekly-class-schedule.md, semester-coursework.md)
+const STUDY_RULES = [
+  'المذاكرة بترتيب: محاضرة واحدة كل مرة، تخلصها وتعدى للى بعدها.',
+  'الفهم الأول: كل نقطة تتشرح بالتفصيل وببساطة، ومفيش فجوة صغيرة تتساب.',
+  'كل نقطة معاها مثال محلول، وفى الآخر قسم Examples Tricks للحاجات الجديدة فى الأمثلة.',
+  'الشرح بالعربى والمصطلحات بالإنجليزى.',
+  'وحدات نفس المادة ورا بعض (Lecture 1, 2, 3, 4) من غير ما مادة تانية تقطعهم.',
+  'الأقرب ميعاد الأول (تسليم/كويز/امتحان).',
+  'بلوكات مذاكرة 45-60 دقيقة بفاصل بينهم.',
+  'الجمعة والسبت والأحد فاضية (وقت مذاكرة البيت).',
+  'الاثنين للخميس مذاكرة بعد المحاضرات بس: مفيش بلوك وقت محاضرة.',
+  'المواد: Statics, Math, Physics, Engineering Chemistry, Engineering Drawing. الثلاثاء أطول يوم (محاضرات ~9:00-16:00)، وفى ستاتيكا الكويز فى المحاضرة.',
+];
 
 function cairoToday(now) {
   const fmt = new Intl.DateTimeFormat('en-GB', { timeZone: 'Africa/Cairo', year: 'numeric', month: '2-digit', day: '2-digit' });
@@ -764,7 +778,8 @@ function buildPlan(input, today) {
     return { ok: false, error: skippedDone ? 'all_tasks_done' : 'need_tasks', skipped_done: skippedDone };
   }
 
-  const freeList = (Array.isArray(input.free_days) ? input.free_days : [])
+  const freeInput = Array.isArray(input.free_days) && input.free_days.length ? input.free_days : DEFAULT_FREE_DAYS;
+  const freeList = freeInput
     .map((d) => String(d || '').trim().slice(0, 3).toLowerCase())
     .filter((d) => WEEKDAYS.some((w) => w.toLowerCase() === d));
   const classList = (Array.isArray(input.classes) ? input.classes : [])
@@ -870,6 +885,7 @@ function buildPlan(input, today) {
         subject: pick.subject || undefined,
         units: take,
         progress: pick.count > 1 ? first + '-' + last + '/' + pick.count : null,
+        how: lang === 'ar' ? 'تفهم النقطة الأول وبعدين مثال محلول' : 'understand the point first, then a worked example',
         why: dayWhy + ' — ' + dueWhy,
       });
       slotIndex += 1;
@@ -887,10 +903,12 @@ function buildPlan(input, today) {
     if (nearest && nearest.dueDays != null) {
       notes += ' بدأت بالأقرب: ' + nearest.title + (nearest.dueDays === 0 ? ' (النهاردة)' : nearest.dueDays === 1 ? ' (بكرة)' : ' (بعد ' + nearest.dueDays + ' يوم)') + '.';
     }
+    notes += ' كل بلوك: تفهم النقطة الأول بمثال محلول، ومفيش فجوة تتساب.';
     if (leftOut.length) notes += ' فيه ' + leftOut.length + ' شغلة ملقيتلهاش وقت (' + leftOut.map((t) => t.title).join('، ') + ')، محتاج أيام أو ساعات أكتر.';
   } else {
     notes = plan.length + (plan.length === 1 ? ' day, ' : ' days, ') + totalBlocks + (totalBlocks === 1 ? ' study block (' : ' study blocks (') + BLOCK_MIN + ' min + ' + BREAK_MIN + ' min break).';
     if (nearest && nearest.dueDays != null) notes += ' Started with the nearest: ' + nearest.title + '.';
+    notes += ' Each block: understand the point first with a worked example, leave no gaps.';
     if (leftOut.length) notes += ' ' + leftOut.length + ' task(s) did not fit: ' + leftOut.map((t) => t.title).join(', ') + '. Add days or hours.';
   }
 
@@ -925,9 +943,10 @@ function buildPlan(input, today) {
 async function planNotesAI(built) {
   if (!OPENAI_API_KEY || !built || !built.plan.length) return null;
   const lang = built.lang;
-  const sys = lang === 'ar'
-    ? 'انت مساعد مذاكرة. بتكتب ملاحظات قصيرة جدا (سطرين بالكتير) بالعربى المصرى عن الجدول اللى اتبنى. رد بـJSON فيه مفتاح notes بس.'
-    : 'You are a study assistant. Write two short sentences of advice about the plan. Reply with JSON containing only the key notes.';
+  const rules = STUDY_RULES.map((r) => '- ' + r).join('\n');
+  const sys = (lang === 'ar'
+    ? 'انت مساعد مذاكرة لمحمد (سنة أولى هندسة). بتكتب ملاحظات قصيرة جدا (سطرين بالكتير) بالعربى المصرى عن الجدول اللى اتبنى، وماشى على قواعده دى بالحرف:\n'
+    : 'You are a study assistant for an engineering student. Write two short sentences of advice about the plan, following these rules exactly:\n') + rules + '\n' + (lang === 'ar' ? 'رد بـJSON فيه مفتاح notes بس.' : 'Reply with JSON containing only the key notes.');
   const summary = {
     days: built.plan.map((d) => ({ day: d.day, date: d.date, blocks: d.blocks.map((b) => ({ start: b.start, minutes: b.minutes, task: b.task })) })),
     tasks: built.tasks,
