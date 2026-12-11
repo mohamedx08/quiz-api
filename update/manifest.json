@@ -1,6 +1,6 @@
 {
-  "versionCode": 21,
-  "versionName": "2.91",
+  "versionCode": 35,
+  "versionName": "3.12",
   "apkUrl": "https://github.com/mohamedx08/quiz-api/releases/latest/download/StudyTime.apk",
-  "notes": "Chat Add button as a floating button with a themed bottom sheet; neutral placeholder examples."
+  "notes": "Solve mode with AI marking and photo proof, sheet + AI questions with diagrams, grades, plan suggestions, weekly analysis."
 }
