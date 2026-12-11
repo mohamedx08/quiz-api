@@ -857,6 +857,52 @@ async function handlePlanSuggest(req, res) {
   return json(res, 200, { ok: true, suggestions: suggestions, dropped: dropped });
 }
 
+/**
+ * His week, read back to him. Numbers in, three or four short lines out.
+ * Groq only; no key -> 503 no_ai and the app just shows its own numbers.
+ */
+async function handleAnalysis(req, res) {
+  const me = await requireUser(req, res);
+  if (!me) return;
+  if (!OPENAI_API_KEY) return json(res, 503, { ok: false, error: 'no_ai' });
+  const wait = aiThrottle(me.id, 'analysis', 60000, 1);
+  if (wait) return json(res, 429, { ok: false, error: 'slow_down', retry_after_seconds: wait });
+  const body = await readJson(req, res);
+  if (!body) return;
+  const topics = Array.isArray(body.topics) ? body.topics.slice(0, 12) : [];
+  const hours = Number(body.hours_this_week || 0) || 0;
+  const last = Number(body.hours_last_week || 0) || 0;
+  const quizzes = Number(body.quizzes || 0) || 0;
+  const streak = Number(body.streak || 0) || 0;
+
+  const prompt = [
+    'You are a study coach. Answer with JSON only: {"lines":["...","...","..."]} — three or four short lines.',
+    'Line 1: the one thing to focus on this week. Line 2: why, from these numbers. Line 3: one concrete step.',
+    'Keep every line under 18 words. No greetings, no markdown.',
+    'His topics and levels: ' + JSON.stringify(topics),
+    'Hours this week: ' + hours + ', last week: ' + last + '. Quizzes taken: ' + quizzes + '. Streak: ' + streak + ' days.',
+  ].join('\n');
+
+  let parsed;
+  try {
+    parsed = await callOpenAIJson(
+      'You give one focus, one reason and one step. Nothing else. Reply with JSON only.',
+      prompt,
+      { timeoutMs: 15000, temperature: 0.3 }
+    );
+  } catch (e) {
+    const msg = String((e && e.message) || '');
+    if (msg === 'empty_response') return json(res, 502, { ok: false, error: 'ai_unreadable' });
+    if (/^provider_4\d\d$/.test(msg)) return json(res, 502, { ok: false, error: 'ai_failed', status: Number(msg.slice(9)) });
+    return json(res, 502, { ok: false, error: 'ai_unreachable' });
+  }
+  const lines = Array.isArray(parsed && parsed.lines)
+    ? parsed.lines.slice(0, 4).map((x) => String(x == null ? '' : x).trim().slice(0, 160)).filter((x) => x.length > 0)
+    : [];
+  if (!lines.length) return json(res, 502, { ok: false, error: 'ai_empty' });
+  return json(res, 200, { ok: true, lines: lines });
+}
+
 async function handleMessages(req, res, url) {
   const me = await requireUser(req, res);
   if (!me) return;
@@ -1293,7 +1339,7 @@ const server = http.createServer(async (req, res) => {
         model: PROVIDER === 'openai' ? OPENAI_MODEL : MODEL,
         key_configured: PROVIDER === 'openai' ? Boolean(OPENAI_API_KEY) : Boolean(GEMINI_API_KEY),
         database_configured: Boolean(DATABASE_URL),
-        usage: 'POST /api/quiz {text} or {file:{mime,base64}} + optional count, lang, difficulty; accounts: /api/auth/signup {email,password,username}, /api/auth/login, /api/auth/username, /api/users/search?q=, /api/friends, /api/messages; planner: POST /api/plan {tasks, free_days, classes, hours_per_day}, POST /api/plan/suggest {plan, preferences}; classes: GET/POST/DELETE /api/classes',
+        usage: 'POST /api/quiz {text} or {file:{mime,base64}} + optional count, lang, difficulty; accounts: /api/auth/signup {email,password,username}, /api/auth/login, /api/auth/username, /api/users/search?q=, /api/friends, /api/messages; planner: POST /api/plan {tasks, free_days, classes, hours_per_day}, POST /api/plan/suggest {plan, preferences}; classes: GET/POST/DELETE /api/classes; analysis: POST /api/analysis',
       });
     }
 
@@ -1332,6 +1378,10 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'POST' && url.pathname === '/api/plan/suggest') {
       return await handlePlanSuggest(req, res);
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/analysis') {
+      return await handleAnalysis(req, res);
     }
 
     if (req.method === 'POST' && url.pathname === '/api/quiz-pdf') {
