@@ -22,6 +22,13 @@ const http = require('http');
 const PORT = process.env.PORT || 8080;
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY || '';
 const MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
+
+// Optional second provider: any OpenAI-compatible endpoint (Groq, Cerebras, OpenRouter...).
+// Set AI_PROVIDER=openai plus OPENAI_BASE_URL / OPENAI_MODEL / OPENAI_API_KEY to use it.
+const OPENAI_API_KEY = process.env.OPENAI_API_KEY || process.env.GROQ_API_KEY || '';
+const OPENAI_BASE_URL = process.env.OPENAI_BASE_URL || 'https://api.groq.com/openai/v1';
+const OPENAI_MODEL = process.env.OPENAI_MODEL || 'llama-3.3-70b-versatile';
+const PROVIDER = process.env.AI_PROVIDER || (GEMINI_API_KEY ? 'gemini' : (OPENAI_API_KEY ? 'openai' : 'gemini'));
 const APP_KEY = process.env.APP_KEY || '';
 const MAX_BODY = 14 * 1024 * 1024;
 
@@ -158,6 +165,47 @@ async function callGemini(parts) {
   }
 }
 
+async function callOpenAI(prompt, sourceText) {
+  const url = OPENAI_BASE_URL.replace(/\/$/, '') + '/chat/completions';
+  const payload = {
+    model: OPENAI_MODEL,
+    temperature: 0.7,
+    response_format: { type: 'json_object' },
+    messages: [
+      { role: 'system', content: 'You write quiz questions and reply with JSON only.' },
+      { role: 'user', content: prompt + '\n\nReply with JSON: {"title": string, "questions": [{"q": string, "options": [4 strings], "answer": number, "explain": string}]}\n\n--- SOURCE START ---\n' + sourceText.slice(0, 60000) + '\n--- SOURCE END ---' },
+    ],
+  };
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), 120000);
+  try {
+    const r = await fetch(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer ' + OPENAI_API_KEY },
+      body: JSON.stringify(payload),
+      signal: ac.signal,
+    });
+    const text = await r.text();
+    if (!r.ok) {
+      const err = new Error('provider_' + r.status);
+      err.detail = text.slice(0, 800);
+      throw err;
+    }
+    const data = JSON.parse(text);
+    const out = data.choices && data.choices[0] && data.choices[0].message ? data.choices[0].message.content : '';
+    if (!out) {
+      const err = new Error('empty_response');
+      err.detail = JSON.stringify(data).slice(0, 800);
+      throw err;
+    }
+    const parsed = JSON.parse(out);
+    if (!Array.isArray(parsed.questions)) throw new Error('bad_shape');
+    return parsed;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 const server = http.createServer(async (req, res) => {
   try {
     if (req.method === 'OPTIONS') {
@@ -174,8 +222,9 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, {
         ok: true,
         service: 'quiz-api',
-        model: MODEL,
-        key_configured: Boolean(GEMINI_API_KEY),
+        provider: PROVIDER,
+        model: PROVIDER === 'openai' ? OPENAI_MODEL : MODEL,
+        key_configured: PROVIDER === 'openai' ? Boolean(OPENAI_API_KEY) : Boolean(GEMINI_API_KEY),
         usage: 'POST /api/quiz {text} or {file:{mime,base64}} + optional count, lang, difficulty',
       });
     }
@@ -184,8 +233,8 @@ const server = http.createServer(async (req, res) => {
       if (APP_KEY && req.headers['x-api-key'] !== APP_KEY) {
         return json(res, 401, { ok: false, error: 'unauthorized' });
       }
-      if (!GEMINI_API_KEY) {
-        return json(res, 503, { ok: false, error: 'server_missing_gemini_key' });
+      if (PROVIDER === 'openai' ? !OPENAI_API_KEY : !GEMINI_API_KEY) {
+        return json(res, 503, { ok: false, error: 'server_missing_api_key', provider: PROVIDER });
       }
       let body;
       try {
@@ -208,6 +257,9 @@ const server = http.createServer(async (req, res) => {
         parts.push({ inlineData: { mimeType: mime, data: String(body.file.base64) } });
       }
       const text = typeof body.text === 'string' ? body.text.trim() : '';
+      if (hasFile && PROVIDER === 'openai') {
+        return json(res, 415, { ok: false, error: 'provider_text_only', hint: 'send extracted text for this provider' });
+      }
       if (!hasFile && text.length < 40) {
         return json(res, 400, { ok: false, error: 'need_text_or_file' });
       }
@@ -216,7 +268,9 @@ const server = http.createServer(async (req, res) => {
 
       const started = Date.now();
       try {
-        const result = await callGemini(parts);
+        const result = PROVIDER === 'openai'
+          ? await callOpenAI(buildPrompt({ count: count, lang: lang, difficulty: difficulty, hasFile: false }), hasFile ? '' : text)
+          : await callGemini(parts);
         const questions = result.questions.slice(0, count).map((q, i) => ({
           id: i + 1,
           q: String(q.q || '').trim(),
@@ -228,7 +282,8 @@ const server = http.createServer(async (req, res) => {
           ok: true,
           title: result.title || body.title || 'Quiz',
           count: questions.length,
-          model: MODEL,
+          model: PROVIDER === 'openai' ? OPENAI_MODEL : MODEL,
+          provider: PROVIDER,
           ms: Date.now() - started,
           questions: questions,
         });
