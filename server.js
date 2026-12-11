@@ -156,6 +156,15 @@ function isRateLimitError(e) {
   return msg === 'provider_429' || msg === 'gemini_429';
 }
 
+// Some provider errors are transient: a JSON validation hiccup is worth one retry.
+function isRetryableError(e) {
+  if (isRateLimitError(e)) return true;
+  const msg = String((e && e.message) || '');
+  const detail = String((e && e.detail) || '');
+  if (msg === 'provider_400' && detail.indexOf('json_validate_failed') >= 0) return true;
+  return false;
+}
+
 
 // Try the primary model, then the fallback model when the primary is rate limited.
 async function generateOpenAI(prompt, sourceText) {
@@ -173,7 +182,7 @@ async function generateOpenAI(prompt, sourceText) {
       return await callOpenAI(prompt, sourceText, a.model);
     } catch (e) {
       lastErr = e;
-      if (!isRateLimitError(e)) throw e;
+      if (!isRetryableError(e)) throw e;
     }
   }
   throw lastErr;
