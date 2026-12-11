@@ -655,6 +655,339 @@ async function handleMessages(req, res, url) {
   });
 }
 
+
+// ---------- study planner (deterministic core + optional AI notes) ----------
+const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const BLOCK_MIN = 50;
+const BREAK_MIN = 10;
+const DAY_END_MIN = 22 * 60;
+const FREE_START_MIN = 16 * 60;
+const EARLIEST_START_MIN = 9 * 60;
+const PLAN_HORIZON_DAYS = 7;
+
+function cairoToday(now) {
+  const fmt = new Intl.DateTimeFormat('en-GB', { timeZone: 'Africa/Cairo', year: 'numeric', month: '2-digit', day: '2-digit' });
+  const parts = fmt.formatToParts(now);
+  const get = (t) => Number(parts.find((x) => x.type === t).value);
+  return { y: get('year'), m: get('month'), d: get('day') };
+}
+
+function dateKey(dt) {
+  return dt.y + '-' + String(dt.m).padStart(2, '0') + '-' + String(dt.d).padStart(2, '0');
+}
+
+function weekdayOf(dt) {
+  return WEEKDAYS[new Date(Date.UTC(dt.y, dt.m - 1, dt.d)).getUTCDay()];
+}
+
+function addDays(dt, n) {
+  const t = new Date(Date.UTC(dt.y, dt.m - 1, dt.d + n));
+  return { y: t.getUTCFullYear(), m: t.getUTCMonth() + 1, d: t.getUTCDate() };
+}
+
+function daysBetween(a, b) {
+  return Math.round((Date.UTC(b.y, b.m - 1, b.d) - Date.UTC(a.y, a.m - 1, a.d)) / 86400000);
+}
+
+function parseDue(raw, today) {
+  const s = String(raw || '').trim();
+  if (!s) return null;
+  let m = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+  if (m) return { y: Number(m[1]), m: Number(m[2]), d: Number(m[3]) };
+  m = s.match(/^(\d{1,2})[\/.-](\d{1,2})[\/.-](\d{4})$/);
+  if (m) return { y: Number(m[3]), m: Number(m[2]), d: Number(m[1]) };
+  const low = s.toLowerCase();
+  if (low === 'today' || low === 'النهاردة' || low === 'اليوم') return today;
+  if (low === 'tomorrow' || low === 'بكرة' || low === 'غدا' || low === 'غداً') return addDays(today, 1);
+  const idx = WEEKDAYS.findIndex((w) => w.toLowerCase() === low.slice(0, 3));
+  if (idx >= 0) {
+    for (let i = 0; i <= 7; i++) {
+      const c = addDays(today, i);
+      if (weekdayOf(c) === WEEKDAYS[idx]) return c;
+    }
+  }
+  return null;
+}
+
+function toMin(v) {
+  const m = String(v == null ? '' : v).match(/^(\d{1,2}):(\d{2})$/);
+  if (!m) return null;
+  const h = Number(m[1]);
+  const mm = Number(m[2]);
+  if (h > 23 || mm > 59) return null;
+  return h * 60 + mm;
+}
+
+function toHhmm(min) {
+  return String(Math.floor(min / 60)).padStart(2, '0') + ':' + String(min % 60).padStart(2, '0');
+}
+
+function roundUp5(min) {
+  return Math.ceil(min / 5) * 5;
+}
+
+function capFirst(str) {
+  const t = String(str || '').trim();
+  if (!t) return t;
+  return t.charAt(0).toUpperCase() + t.slice(1);
+}
+
+function buildPlan(input, today) {
+  const lang = /[\u0600-\u06FF]/.test(JSON.stringify(input)) ? 'ar' : 'en';
+  const rawTasks = Array.isArray(input.tasks) ? input.tasks.slice(0, 50) : [];
+  const tasks = [];
+  for (const t of rawTasks) {
+    const title = String((t && (t.title || t.task || t.name)) || '').trim().slice(0, 120);
+    if (!title) continue;
+    const subject = String((t && t.subject) || '').trim().slice(0, 60);
+    const dueRaw = t && t.due != null ? String(t.due).trim().slice(0, 40) : '';
+    const dueDate = parseDue(dueRaw, today);
+    let count = Number(t && t.count);
+    if (!isFinite(count) || count < 1) count = 1;
+    count = Math.min(Math.floor(count), 60);
+    tasks.push({
+      title: title,
+      subject: subject,
+      due: dueRaw,
+      dueDate: dueDate ? dateKey(dueDate) : null,
+      dueDays: dueDate ? daysBetween(today, dueDate) : null,
+      count: count,
+      unit: String((t && t.unit) || '').trim().slice(0, 30) || null,
+      done: 0,
+      blocks: 0,
+    });
+  }
+  if (!tasks.length) return { ok: false, error: 'need_tasks' };
+
+  const freeList = (Array.isArray(input.free_days) ? input.free_days : [])
+    .map((d) => String(d || '').trim().slice(0, 3).toLowerCase())
+    .filter((d) => WEEKDAYS.some((w) => w.toLowerCase() === d));
+  const classList = (Array.isArray(input.classes) ? input.classes : [])
+    .map((c) => ({ day: String((c && c.day) || '').trim().slice(0, 3).toLowerCase(), time: toMin(c && c.time), subject: String((c && c.subject) || '').trim().slice(0, 60) }))
+    .filter((c) => c.day && c.time != null && WEEKDAYS.some((w) => w.toLowerCase() === c.day))
+    .sort((a, b) => a.time - b.time);
+
+  let hours = Number(input.hours_per_day);
+  if (!isFinite(hours) || hours <= 0) hours = 3;
+  hours = Math.min(Math.max(hours, 1), 10);
+  const maxBlocksPerDay = Math.max(1, Math.floor(hours));
+
+  const days = [];
+  for (let i = 0; i < PLAN_HORIZON_DAYS; i++) {
+    const dt = addDays(today, i);
+    const wd = weekdayOf(dt);
+    const wdKey = wd.toLowerCase();
+    const isFree = freeList.length ? freeList.indexOf(wdKey) >= 0 : true;
+    const dayClasses = classList.filter((c) => c.day === wdKey);
+    if (!isFree && !dayClasses.length) continue;
+    let start = FREE_START_MIN;
+    if (dayClasses.length) {
+      start = roundUp5(dayClasses[dayClasses.length - 1].time + 90 + 30);
+    } else if (maxBlocksPerDay > 3) {
+      start = EARLIEST_START_MIN;
+    }
+    if (start < EARLIEST_START_MIN) start = EARLIEST_START_MIN;
+    const slots = [];
+    let cur = start;
+    while (cur + BLOCK_MIN <= DAY_END_MIN && slots.length < maxBlocksPerDay) {
+      slots.push(cur);
+      cur += BLOCK_MIN + BREAK_MIN;
+    }
+    days.push({ date: dt, wd: wd, key: dateKey(dt), isFree: isFree, classes: dayClasses, start: start, slots: slots });
+  }
+
+  // Order tasks so one subject's units stay together: no interleaving between subjects.
+  const groups = new Map();
+  tasks.forEach((t, i) => {
+    const key = String(t.subject || t.title).toLowerCase();
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push({ t: t, i: i });
+  });
+  const groupList = Array.from(groups.values());
+  for (const g of groupList) {
+    g.sort((a, b) => ((a.t.dueDays == null ? 9999 : a.t.dueDays) - (b.t.dueDays == null ? 9999 : b.t.dueDays)) || (a.i - b.i));
+  }
+  groupList.sort((a, b) => {
+    const da = a[0].t.dueDays == null ? 9999 : a[0].t.dueDays;
+    const db = b[0].t.dueDays == null ? 9999 : b[0].t.dueDays;
+    return (da - db) || (a[0].i - b[0].i);
+  });
+  const ordered = [];
+  for (const g of groupList) for (const x of g) ordered.push(x.t);
+
+  const totalSlots = days.reduce((n, d) => n + d.slots.length, 0);
+  const totalUnits = ordered.reduce((n, t) => n + t.count, 0);
+  const plan = [];
+  let slotIndex = 0;
+  let cursor = 0;
+
+  for (const day of days) {
+    const blocks = [];
+    for (const startMin of day.slots) {
+      while (cursor < ordered.length && ordered[cursor].done >= ordered[cursor].count) cursor++;
+      if (cursor >= ordered.length) break;
+      const pick = ordered[cursor];
+      const left = pick.count - pick.done;
+      const remainingUnits = ordered.reduce((n, t) => n + (t.count - t.done), 0);
+      const slotsLeft = totalSlots - slotIndex;
+      let take = 1;
+      if (remainingUnits > slotsLeft) take = Math.max(1, Math.ceil(remainingUnits / slotsLeft));
+      take = Math.min(take, left);
+      const first = pick.done + 1;
+      const last = pick.done + take;
+      pick.done += take;
+      pick.blocks += 1;
+      let label = pick.title;
+      if (pick.count > 1) {
+        const unit = capFirst(pick.unit || (lang === 'ar' ? 'وحدة' : 'part'));
+        const of = lang === 'ar' ? 'من' : 'of';
+        label = take > 1
+          ? pick.title + ' — ' + unit + ' ' + first + '\u2013' + last + ' ' + of + ' ' + pick.count
+          : pick.title + ' — ' + unit + ' ' + first + ' ' + of + ' ' + pick.count;
+      }
+      const dueWhy = pick.dueDays == null
+        ? (lang === 'ar' ? 'مفيش ميعاد محدد، فبنقسّمه بالتساوى' : 'no fixed due date, so it is spread evenly')
+        : (lang === 'ar'
+          ? 'ميعاد التسليم ' + (pick.dueDays === 0 ? 'النهاردة' : pick.dueDays === 1 ? 'بكرة' : 'بعد ' + pick.dueDays + ' يوم')
+          : 'due ' + (pick.dueDays === 0 ? 'today' : pick.dueDays === 1 ? 'tomorrow' : 'in ' + pick.dueDays + ' days'));
+      const lastClass = day.classes.length ? day.classes[day.classes.length - 1] : null;
+      const dayWhy = lastClass
+        ? (lang === 'ar'
+          ? 'بعد آخر محاضرة (' + (lastClass.subject || 'محاضرة') + ' ' + toHhmm(lastClass.time) + ')'
+          : 'after your last class (' + (lastClass.subject || 'class') + ' ' + toHhmm(lastClass.time) + ')')
+        : (lang === 'ar' ? 'يوم فاضى' : 'free day');
+      blocks.push({
+        start: toHhmm(startMin),
+        end: toHhmm(startMin + BLOCK_MIN),
+        minutes: BLOCK_MIN,
+        task: label,
+        title: pick.title,
+        subject: pick.subject || undefined,
+        units: take,
+        progress: pick.count > 1 ? first + '-' + last + '/' + pick.count : null,
+        why: dayWhy + ' — ' + dueWhy,
+      });
+      slotIndex += 1;
+    }
+    if (blocks.length) plan.push({ day: day.wd, date: day.key, blocks: blocks });
+  }
+
+  const totalBlocks = plan.reduce((n, d) => n + d.blocks.length, 0);
+  const leftOut = tasks.filter((t) => t.done === 0);
+  const nearest = tasks.slice().sort((a, b) => (a.dueDays == null ? 9999 : a.dueDays) - (b.dueDays == null ? 9999 : b.dueDays))[0];
+
+  let notes;
+  if (lang === 'ar') {
+    notes = 'خطة ' + plan.length + ' يوم، ' + totalBlocks + ' بلوك مذاكرة (' + BLOCK_MIN + ' دقيقة + ' + BREAK_MIN + ' راحة).';
+    if (nearest && nearest.dueDays != null) {
+      notes += ' بدأت بالأقرب: ' + nearest.title + (nearest.dueDays === 0 ? ' (النهاردة)' : nearest.dueDays === 1 ? ' (بكرة)' : ' (بعد ' + nearest.dueDays + ' يوم)') + '.';
+    }
+    if (leftOut.length) notes += ' فيه ' + leftOut.length + ' شغلة ملقيتلهاش وقت (' + leftOut.map((t) => t.title).join('، ') + ')، محتاج أيام أو ساعات أكتر.';
+  } else {
+    notes = plan.length + (plan.length === 1 ? ' day, ' : ' days, ') + totalBlocks + (totalBlocks === 1 ? ' study block (' : ' study blocks (') + BLOCK_MIN + ' min + ' + BREAK_MIN + ' min break).';
+    if (nearest && nearest.dueDays != null) notes += ' Started with the nearest: ' + nearest.title + '.';
+    if (leftOut.length) notes += ' ' + leftOut.length + ' task(s) did not fit: ' + leftOut.map((t) => t.title).join(', ') + '. Add days or hours.';
+  }
+
+  return {
+    ok: true,
+    lang: lang,
+    plan: plan,
+    notes: notes,
+    tasks: tasks.map((t) => ({
+      title: t.title,
+      subject: t.subject || null,
+      due: t.due || null,
+      due_date: t.dueDate,
+      due_in_days: t.dueDays,
+      count: t.count,
+      unit: t.unit,
+      scheduled_units: t.done,
+      blocks: t.blocks,
+    })),
+    totals: {
+      days: plan.length,
+      blocks: totalBlocks,
+      study_minutes: totalBlocks * BLOCK_MIN,
+      units_total: totalUnits,
+      units_scheduled: tasks.reduce((n, t) => n + t.done, 0),
+      unscheduled: leftOut.map((t) => t.title),
+    },
+  };
+}
+
+async function planNotesAI(built) {
+  if (!OPENAI_API_KEY || !built || !built.plan.length) return null;
+  const lang = built.lang;
+  const sys = lang === 'ar'
+    ? 'انت مساعد مذاكرة. بتكتب ملاحظات قصيرة جدا (سطرين بالكتير) بالعربى المصرى عن الجدول اللى اتبنى. رد بـJSON فيه مفتاح notes بس.'
+    : 'You are a study assistant. Write two short sentences of advice about the plan. Reply with JSON containing only the key notes.';
+  const summary = {
+    days: built.plan.map((d) => ({ day: d.day, date: d.date, blocks: d.blocks.map((b) => ({ start: b.start, minutes: b.minutes, task: b.task })) })),
+    tasks: built.tasks,
+    totals: built.totals,
+  };
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), 12000);
+  try {
+    const r = await fetch(OPENAI_BASE_URL.replace(/\/$/, '') + '/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer ' + OPENAI_API_KEY },
+      body: JSON.stringify({
+        model: OPENAI_MODEL,
+        temperature: 0.4,
+        max_tokens: 300,
+        response_format: { type: 'json_object' },
+        messages: [
+          { role: 'system', content: sys },
+          { role: 'user', content: 'Study plan JSON:\n' + JSON.stringify(summary).slice(0, 4000) + '\n\nReply with JSON: {"notes": string}' },
+        ],
+      }),
+      signal: ac.signal,
+    });
+    if (!r.ok) return null;
+    const data = await r.json();
+    const txt = data && data.choices && data.choices[0] && data.choices[0].message ? data.choices[0].message.content : '';
+    if (!txt) return null;
+    const parsed = JSON.parse(txt);
+    const notes = String((parsed && parsed.notes) || '').trim();
+    if (notes.length < 8) return null;
+    return notes.slice(0, 500);
+  } catch (e) {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function handlePlan(req, res) {
+  const me = await requireUser(req, res);
+  if (!me) return;
+  const body = await readJson(req, res);
+  if (!body) return;
+  let built;
+  try {
+    built = buildPlan(body, cairoToday(new Date()));
+  } catch (e) {
+    return json(res, 400, { ok: false, error: 'bad_plan_request', detail: String(e.message || e).slice(0, 200) });
+  }
+  if (!built.ok) return json(res, 400, { ok: false, error: built.error });
+  let notes = built.notes;
+  let source = 'rules';
+  if (body.ai !== false) {
+    const aiNotes = await planNotesAI(built);
+    if (aiNotes) { notes = aiNotes; source = 'ai'; }
+  }
+  return json(res, 200, {
+    ok: true,
+    plan: built.plan,
+    notes: notes,
+    notes_source: source,
+    tasks: built.tasks,
+    totals: built.totals,
+  });
+}
+
 const server = http.createServer(async (req, res) => {
   try {
     if (req.method === 'OPTIONS') {
@@ -675,7 +1008,7 @@ const server = http.createServer(async (req, res) => {
         model: PROVIDER === 'openai' ? OPENAI_MODEL : MODEL,
         key_configured: PROVIDER === 'openai' ? Boolean(OPENAI_API_KEY) : Boolean(GEMINI_API_KEY),
         database_configured: Boolean(DATABASE_URL),
-        usage: 'POST /api/quiz {text} or {file:{mime,base64}} + optional count, lang, difficulty; accounts: /api/auth/signup {email,password,username}, /api/auth/login, /api/auth/username, /api/users/search?q=, /api/friends, /api/messages',
+        usage: 'POST /api/quiz {text} or {file:{mime,base64}} + optional count, lang, difficulty; accounts: /api/auth/signup {email,password,username}, /api/auth/login, /api/auth/username, /api/users/search?q=, /api/friends, /api/messages; planner: POST /api/plan {tasks, free_days, classes, hours_per_day}',
       });
     }
 
@@ -701,6 +1034,10 @@ const server = http.createServer(async (req, res) => {
 
     if ((req.method === 'GET' || req.method === 'POST') && url.pathname === '/api/messages') {
       return await handleMessages(req, res, url);
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/plan') {
+      return await handlePlan(req, res);
     }
 
     if (req.method === 'POST' && url.pathname === '/api/quiz-pdf') {
