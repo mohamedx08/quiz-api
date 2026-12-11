@@ -1,6 +1,6 @@
 {
-  "versionCode": 16,
-  "versionName": "2.5",
+  "versionCode": 17,
+  "versionName": "2.6",
   "apkUrl": "https://github.com/mohamedx08/quiz-api/releases/latest/download/StudyTime.apk",
-  "notes": "Assignments tab with a real table|Plan my week (server splits your study time)|Schedule with week and day views|No timer: start, finish, quiz opens"
+  "notes": "New home layout: Next up first|Ask Gemini inside a session|Faster, cleaner"
 }
