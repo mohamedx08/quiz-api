@@ -57,7 +57,7 @@ function json(res, code, obj) {
     'content-length': Buffer.byteLength(body),
     'access-control-allow-origin': '*',
     'access-control-allow-headers': 'content-type, x-api-key, authorization',
-    'access-control-allow-methods': 'GET, POST, OPTIONS',
+    'access-control-allow-methods': 'GET, POST, PUT, DELETE, OPTIONS',
   });
   res.end(body);
 }
@@ -165,6 +165,72 @@ function isRetryableError(e) {
   return false;
 }
 
+
+// One JSON answer from the model with a hard timeout, the same retry ladder and fallback model.
+async function callOpenAIJson(system, userPrompt, opts) {
+  const options = opts || {};
+  const timeoutMs = options.timeoutMs || 15000;
+  const temperature = options.temperature == null ? 0.2 : options.temperature;
+  const attempts = [
+    { model: OPENAI_MODEL, delay: 0 },
+    { model: OPENAI_MODEL, delay: 3000 },
+    { model: OPENAI_FALLBACK_MODEL, delay: 0 },
+  ];
+  let lastErr;
+  for (const a of attempts) {
+    if (a.delay) await new Promise((r) => setTimeout(r, a.delay));
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), timeoutMs);
+    try {
+      const r = await fetch(OPENAI_BASE_URL.replace(/\/$/, '') + '/chat/completions', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer ' + OPENAI_API_KEY },
+        body: JSON.stringify({
+          model: a.model,
+          temperature: temperature,
+          response_format: { type: 'json_object' },
+          messages: [
+            { role: 'system', content: system },
+            { role: 'user', content: userPrompt },
+          ],
+        }),
+        signal: ac.signal,
+      });
+      const text = await r.text();
+      if (!r.ok) {
+        const err = new Error('provider_' + r.status);
+        err.detail = text.slice(0, 400);
+        throw err;
+      }
+      const data = JSON.parse(text);
+      const out = data && data.choices && data.choices[0] && data.choices[0].message ? data.choices[0].message.content : '';
+      if (!out) throw new Error('empty_response');
+      return JSON.parse(String(out).replace(/```json|```/g, '').trim());
+    } catch (e) {
+      lastErr = e;
+      if (!isRetryableError(e)) throw e;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  throw lastErr;
+}
+
+// Simple per-user throttle for the AI routes: one call per user per window.
+const aiHits = new Map();
+function aiThrottle(userId, key, windowMs, max) {
+  const k = key + ':' + userId;
+  const now = Date.now();
+  if (aiHits.size > 5000) aiHits.clear();
+  const hits = (aiHits.get(k) || []).filter((t) => now - t < windowMs);
+  if (hits.length >= max) {
+    aiHits.set(k, hits);
+    return Math.max(1, Math.ceil((windowMs - (now - hits[0])) / 1000));
+  }
+  hits.push(now);
+  aiHits.set(k, hits);
+  return 0;
+}
 
 // Try the primary model, then the fallback model when the primary is rate limited.
 async function generateOpenAI(prompt, sourceText) {
@@ -363,8 +429,6 @@ async function ensureSchema() {
     created_at timestamptz NOT NULL DEFAULT now()
   )`);
   await db().query(`CREATE INDEX IF NOT EXISTS messages_pair_idx ON messages (from_id, to_id, id)`);
-  // newest-first reads for the conversation list, without a sort on every page
-  await db().query(`CREATE INDEX IF NOT EXISTS messages_pair_id_desc_idx ON messages (from_id, to_id, id DESC)`);
   // his timetable lives on the server too, so the same week shows on any phone
   await db().query(`CREATE TABLE IF NOT EXISTS classes (
     id bigserial PRIMARY KEY,
@@ -623,6 +687,12 @@ async function handleClasses(req, res, url) {
 
   if (req.method === 'GET') {
     const since = String(url.searchParams.get('since') || '').trim();
+    if (since) {
+      const looksIso = /^\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?)?$/.test(since);
+      if (!looksIso || isNaN(Date.parse(since))) {
+        return json(res, 400, { ok: false, error: 'bad_since', hint: 'ISO date or timestamp' });
+      }
+    }
     const limit = Math.min(Math.max(Number(url.searchParams.get('limit') || 100) || 100, 1), 200);
     const offset = Math.max(Number(url.searchParams.get('offset') || 0) || 0, 0);
     const params = [me.id];
@@ -673,24 +743,41 @@ async function handleClasses(req, res, url) {
   const list = Array.isArray(body.classes) ? body.classes : null;
   if (!list) return json(res, 400, { ok: false, error: 'need_classes' });
   if (list.length > 200) return json(res, 400, { ok: false, error: 'batch_too_large', max: 200 });
-  let saved = 0;
+  const rows = [];
   for (const c of list) {
-    const uid = String(c.uid || '').trim();
-    const subject = String(c.subject || '').trim();
+    const uid = String((c && c.uid) || '').trim();
+    const subject = String((c && c.subject) || '').trim();
     if (!uid || !subject) continue;
-    await db().query(
-      `INSERT INTO classes (user_id, uid, day, time, subject, room, deleted, updated_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, COALESCE($8::timestamptz, now()))
-       ON CONFLICT (user_id, uid) DO UPDATE SET
-         day = EXCLUDED.day, time = EXCLUDED.time, subject = EXCLUDED.subject,
-         room = EXCLUDED.room, deleted = EXCLUDED.deleted, updated_at = EXCLUDED.updated_at
-       WHERE EXCLUDED.updated_at >= classes.updated_at`,
-      [me.id, uid, String(c.day || 'Mon'), String(c.time || ''), subject,
-       String(c.room || ''), Boolean(c.deleted), c.updated_at || null]
-    );
-    saved++;
+    rows.push({
+      uid: uid,
+      day: String(c.day || 'Mon'),
+      time: String(c.time || ''),
+      subject: subject,
+      room: String(c.room || ''),
+      deleted: c.deleted === true,
+      updated_at: c.updated_at || null,
+    });
   }
-  return json(res, 200, { ok: true, saved });
+  const ignored = list.length - rows.length;
+  if (!rows.length) return json(res, 200, { ok: true, saved: 0, skipped: 0, ignored: ignored });
+  const params = [me.id];
+  const tuples = rows.map((r) => {
+    const b = params.length;
+    params.push(r.uid, r.day, r.time, r.subject, r.room, r.deleted, r.updated_at);
+    return '($1, $' + (b + 1) + ', $' + (b + 2) + ', $' + (b + 3) + ', $' + (b + 4) + ', $' + (b + 5) + ', $' + (b + 6) + ', COALESCE($' + (b + 7) + '::timestamptz, now()))';
+  });
+  const written = await db().query(
+    `INSERT INTO classes (user_id, uid, day, time, subject, room, deleted, updated_at)
+     VALUES ${tuples.join(', ')}
+     ON CONFLICT (user_id, uid) DO UPDATE SET
+       day = EXCLUDED.day, time = EXCLUDED.time, subject = EXCLUDED.subject,
+       room = EXCLUDED.room, deleted = EXCLUDED.deleted, updated_at = EXCLUDED.updated_at
+     WHERE EXCLUDED.updated_at >= classes.updated_at
+     RETURNING uid`,
+    params
+  );
+  const saved = written.rowCount || 0;
+  return json(res, 200, { ok: true, saved: saved, skipped: rows.length - saved, ignored: ignored });
 }
 
 /**
@@ -702,11 +789,26 @@ async function handlePlanSuggest(req, res) {
   const me = await requireUser(req, res);
   if (!me) return;
   if (!OPENAI_API_KEY) return json(res, 503, { ok: false, error: 'no_ai' });
+  const wait = aiThrottle(me.id, 'plan_suggest', 60000, 1);
+  if (wait) return json(res, 429, { ok: false, error: 'slow_down', retry_after_seconds: wait });
   const body = await readJson(req, res);
   if (!body) return;
   const plan = Array.isArray(body.plan) ? body.plan : [];
   if (!plan.length) return json(res, 400, { ok: false, error: 'need_plan' });
   const prefs = String(body.preferences || '').slice(0, 800);
+
+  const days = [];
+  const occupied = {};
+  for (const day of plan) {
+    const d = String((day && day.day) || '').trim();
+    if (!d) continue;
+    if (days.indexOf(d) < 0) days.push(d);
+    const blocks = Array.isArray(day.blocks) ? day.blocks : [];
+    for (const b of blocks) {
+      const start = String((b && b.start) || '').trim();
+      if (/^\d{2}:\d{2}$/.test(start)) occupied[d + '|' + start] = true;
+    }
+  }
 
   const prompt = [
     'You adjust a study plan. You never add or remove blocks, you only move or swap them.',
@@ -716,36 +818,43 @@ async function handlePlanSuggest(req, res) {
     'The plan: ' + JSON.stringify(plan).slice(0, 6000),
   ].join('\n');
 
+  let parsed;
   try {
-    const r = await fetch(OPENAI_BASE_URL.replace(/\/$/, '') + '/chat/completions', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: 'Bearer ' + OPENAI_API_KEY,
-      },
-      body: JSON.stringify({
-        model: OPENAI_MODEL || OPENAI_FALLBACK_MODEL,
-        temperature: 0.2,
-        messages: [
-          { role: 'system', content: 'You only move blocks that already exist in the plan.' },
-          { role: 'user', content: prompt },
-        ],
-      }),
-    });
-    if (!r.ok) return json(res, 502, { ok: false, error: 'ai_failed', status: r.status });
-    const data = await r.json();
-    const text = (((data.choices || [])[0] || {}).message || {}).content || '{}';
-    let parsed = {};
-    try {
-      parsed = JSON.parse(String(text).replace(/```json|```/g, '').trim());
-    } catch (e) {
-      return json(res, 502, { ok: false, error: 'ai_unreadable' });
-    }
-    const list = Array.isArray(parsed.suggestions) ? parsed.suggestions.slice(0, 4) : [];
-    return json(res, 200, { ok: true, suggestions: list });
+    parsed = await callOpenAIJson(
+      'You only move blocks that already exist in the plan. Reply with JSON only.',
+      prompt,
+      { timeoutMs: 15000, temperature: 0.2 }
+    );
   } catch (e) {
+    const msg = String((e && e.message) || '');
+    if (msg === 'empty_response' || msg === 'bad_shape') return json(res, 502, { ok: false, error: 'ai_unreadable' });
+    if (/^provider_4\d\d$/.test(msg)) return json(res, 502, { ok: false, error: 'ai_failed', status: Number(msg.slice(9)) });
     return json(res, 502, { ok: false, error: 'ai_unreachable' });
   }
+
+  const raw = Array.isArray(parsed && parsed.suggestions) ? parsed.suggestions : [];
+  const suggestions = [];
+  let dropped = 0;
+  for (const s of raw) {
+    if (suggestions.length >= 4) break;
+    const from = s && s.from ? s.from : {};
+    const to = s && s.to ? s.to : {};
+    const fromDay = String(from.day || '').trim();
+    const fromStart = String(from.start || '').trim();
+    const toDay = String(to.day || '').trim();
+    const toStart = String(to.start || '').trim();
+    const fromOk = Boolean(occupied[fromDay + '|' + fromStart]);
+    const toTimeOk = /^([01]\d|2[0-3]):[0-5]\d$/.test(toStart);
+    const toDayOk = days.indexOf(toDay) >= 0;
+    const targetFree = !occupied[toDay + '|' + toStart] || (toDay === fromDay && toStart === fromStart);
+    if (!fromOk || !toTimeOk || !toDayOk || !targetFree) { dropped++; continue; }
+    suggestions.push({
+      from: { day: fromDay, start: fromStart },
+      to: { day: toDay, start: toStart },
+      why: String((s && s.why) || '').slice(0, 200),
+    });
+  }
+  return json(res, 200, { ok: true, suggestions: suggestions, dropped: dropped });
 }
 
 async function handleMessages(req, res, url) {
@@ -1169,8 +1278,8 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'OPTIONS') {
       res.writeHead(204, {
         'access-control-allow-origin': '*',
-        'access-control-allow-headers': 'content-type, x-api-key',
-        'access-control-allow-methods': 'GET, POST, OPTIONS',
+        'access-control-allow-headers': 'content-type, x-api-key, authorization',
+        'access-control-allow-methods': 'GET, POST, PUT, DELETE, OPTIONS',
       });
       return res.end();
     }
