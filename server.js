@@ -29,6 +29,11 @@ const OPENAI_API_KEY = process.env.OPENAI_API_KEY || process.env.GROQ_API_KEY ||
 const OPENAI_BASE_URL = process.env.OPENAI_BASE_URL || 'https://api.groq.com/openai/v1';
 const OPENAI_MODEL = process.env.OPENAI_MODEL || 'llama-3.3-70b-versatile';
 const PROVIDER = process.env.AI_PROVIDER || (GEMINI_API_KEY ? 'gemini' : (OPENAI_API_KEY ? 'openai' : 'gemini'));
+
+// Accounts + cross-device sync. Needs DATABASE_URL (Postgres). Endpoints answer 503 until it is set.
+const DATABASE_URL = process.env.DATABASE_URL || '';
+const TOKEN_SECRET = process.env.TOKEN_SECRET || 'set-TOKEN_SECRET-in-env';
+const TOKEN_TTL_MS = 1000 * 60 * 60 * 24 * 180;
 const APP_KEY = process.env.APP_KEY || '';
 const MAX_BODY = 14 * 1024 * 1024;
 
@@ -76,7 +81,9 @@ function buildPrompt({ count, lang, difficulty, hasFile }) {
   const langLine =
     lang === 'en'
       ? 'Write every question, option and explanation in English.'
-      : 'Write every question, option and explanation in Arabic (Egyptian-friendly Modern Standard Arabic is fine). Keep technical terms in English where that is how they are taught.';
+      : lang === 'ar'
+      ? 'Write every question, option and explanation in Arabic (Egyptian-friendly Modern Standard Arabic is fine). Keep technical terms in English where that is how they are taught.'
+      : 'Write every question, option and explanation in the same language as the source material. If the source is in English, write in English; if it is in Arabic, write in Arabic. Never translate the source language.';
   return [
     'You are a study assistant that turns a lecture or problem sheet into exam-style multiple-choice questions.',
     hasFile
@@ -91,8 +98,9 @@ function buildPrompt({ count, lang, difficulty, hasFile }) {
     'Rules:',
     '- Exactly 4 options per question, exactly one correct.',
     '- Distractors must be plausible and based on common mistakes.',
-    '- Mix question types: definitions, calculations, and "which of the following" style.',
-    '- If the source has numbers or formulas, at least a third of the questions should require using them.',
+    '- Balance the quiz: roughly half of the questions must be theory (definitions, concepts, "which statement is correct", understanding of the principles), and roughly half must be computational (use the numbers, formulas or worked examples in the source).',
+    '- If the source has no numbers or formulas, make every question conceptual instead of inventing calculations.',
+    '- Do not turn the quiz into pure arithmetic: a student must also show they understand the ideas.',
     '- Keep each question self-contained and unambiguous.',
     '- Add a short explanation (1-2 sentences) saying why the answer is right.',
     '- Do not invent material that is not in the source.',
@@ -206,6 +214,130 @@ async function callOpenAI(prompt, sourceText) {
   }
 }
 
+
+// ---------- accounts + sync ----------
+let pool = null;
+let schemaReady = false;
+
+function db() {
+  if (!pool) {
+    const { Pool } = require('pg');
+    pool = new Pool({
+      connectionString: DATABASE_URL,
+      ssl: /localhost|127\.0\.0\.1/.test(DATABASE_URL) ? false : { rejectUnauthorized: false },
+      max: 3,
+    });
+  }
+  return pool;
+}
+
+async function ensureSchema() {
+  if (schemaReady) return;
+  await db().query(`CREATE TABLE IF NOT EXISTS users (
+    id bigserial PRIMARY KEY,
+    email text UNIQUE NOT NULL,
+    pass_hash text NOT NULL,
+    data jsonb NOT NULL DEFAULT '{}'::jsonb,
+    updated_at timestamptz NOT NULL DEFAULT now()
+  )`);
+  schemaReady = true;
+}
+
+function hashPassword(password) {
+  const crypto = require('crypto');
+  const salt = crypto.randomBytes(16).toString('hex');
+  const hash = crypto.scryptSync(password, salt, 64).toString('hex');
+  return salt + ':' + hash;
+}
+
+function checkPassword(password, stored) {
+  const crypto = require('crypto');
+  const parts = String(stored || '').split(':');
+  if (parts.length !== 2) return false;
+  const hash = crypto.scryptSync(password, parts[0], 64).toString('hex');
+  return crypto.timingSafeEqual(Buffer.from(hash, 'hex'), Buffer.from(parts[1], 'hex'));
+}
+
+function makeToken(userId) {
+  const crypto = require('crypto');
+  const exp = Date.now() + TOKEN_TTL_MS;
+  const body = userId + '.' + exp;
+  const sig = crypto.createHmac('sha256', TOKEN_SECRET).update(body).digest('hex');
+  return body + '.' + sig;
+}
+
+function readToken(header) {
+  const crypto = require('crypto');
+  const raw = String(header || '').replace(/^Bearer\s+/i, '').trim();
+  const parts = raw.split('.');
+  if (parts.length !== 3) return null;
+  const body = parts[0] + '.' + parts[1];
+  const expect = crypto.createHmac('sha256', TOKEN_SECRET).update(body).digest('hex');
+  if (expect.length !== parts[2].length) return null;
+  if (!crypto.timingSafeEqual(Buffer.from(expect), Buffer.from(parts[2]))) return null;
+  if (Number(parts[1]) < Date.now()) return null;
+  return { userId: Number(parts[0]) };
+}
+
+async function handleAuth(req, res, pathname) {
+  if (!DATABASE_URL) return json(res, 503, { ok: false, error: 'server_missing_database' });
+  let body;
+  try {
+    body = JSON.parse((await readBody(req)) || '{}');
+  } catch (e) {
+    return json(res, 400, { ok: false, error: 'invalid_json' });
+  }
+  const email = String(body.email || '').trim().toLowerCase();
+  const password = String(body.password || '');
+  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return json(res, 400, { ok: false, error: 'invalid_email' });
+  if (password.length < 6) return json(res, 400, { ok: false, error: 'password_too_short' });
+  await ensureSchema();
+  if (pathname === '/api/auth/signup') {
+    const exists = await db().query('SELECT id FROM users WHERE email = $1', [email]);
+    if (exists.rows.length) return json(res, 409, { ok: false, error: 'email_taken' });
+    const ins = await db().query(
+      'INSERT INTO users (email, pass_hash) VALUES ($1, $2) RETURNING id',
+      [email, hashPassword(password)]
+    );
+    const id = ins.rows[0].id;
+    return json(res, 200, { ok: true, user_id: id, token: makeToken(id) });
+  }
+  const row = await db().query('SELECT id, pass_hash FROM users WHERE email = $1', [email]);
+  if (!row.rows.length || !checkPassword(password, row.rows[0].pass_hash)) {
+    return json(res, 401, { ok: false, error: 'wrong_email_or_password' });
+  }
+  const id = row.rows[0].id;
+  return json(res, 200, { ok: true, user_id: id, token: makeToken(id) });
+}
+
+async function handleData(req, res) {
+  if (!DATABASE_URL) return json(res, 503, { ok: false, error: 'server_missing_database' });
+  const auth = readToken(req.headers.authorization);
+  if (!auth) return json(res, 401, { ok: false, error: 'invalid_or_expired_token' });
+  await ensureSchema();
+  if (req.method === 'GET') {
+    const row = await db().query('SELECT data, updated_at FROM users WHERE id = $1', [auth.userId]);
+    if (!row.rows.length) return json(res, 404, { ok: false, error: 'user_not_found' });
+    return json(res, 200, { ok: true, data: row.rows[0].data, updated_at: row.rows[0].updated_at });
+  }
+  let body;
+  try {
+    body = JSON.parse((await readBody(req)) || '{}');
+  } catch (e) {
+    return json(res, 400, { ok: false, error: 'invalid_json' });
+  }
+  if (typeof body.data !== 'object' || body.data === null) {
+    return json(res, 400, { ok: false, error: 'need_data_object' });
+  }
+  const text = JSON.stringify(body.data);
+  if (text.length > 2 * 1024 * 1024) return json(res, 413, { ok: false, error: 'data_too_large' });
+  const up = await db().query(
+    'UPDATE users SET data = $1::jsonb, updated_at = now() WHERE id = $2 RETURNING updated_at',
+    [text, auth.userId]
+  );
+  return json(res, 200, { ok: true, updated_at: up.rows[0].updated_at });
+}
+
 const server = http.createServer(async (req, res) => {
   try {
     if (req.method === 'OPTIONS') {
@@ -225,8 +357,17 @@ const server = http.createServer(async (req, res) => {
         provider: PROVIDER,
         model: PROVIDER === 'openai' ? OPENAI_MODEL : MODEL,
         key_configured: PROVIDER === 'openai' ? Boolean(OPENAI_API_KEY) : Boolean(GEMINI_API_KEY),
+        database_configured: Boolean(DATABASE_URL),
         usage: 'POST /api/quiz {text} or {file:{mime,base64}} + optional count, lang, difficulty',
       });
+    }
+
+    if (req.method === 'POST' && (url.pathname === '/api/auth/signup' || url.pathname === '/api/auth/login')) {
+      return await handleAuth(req, res, url.pathname);
+    }
+
+    if ((req.method === 'GET' || req.method === 'PUT' || req.method === 'POST') && url.pathname === '/api/data') {
+      return await handleData(req, res);
     }
 
     if (req.method === 'POST' && url.pathname === '/api/quiz') {
@@ -243,7 +384,7 @@ const server = http.createServer(async (req, res) => {
         return json(res, 400, { ok: false, error: 'invalid_json' });
       }
       const count = Math.min(Math.max(parseInt(body.count, 10) || 10, 1), 30);
-      const lang = body.lang === 'en' ? 'en' : 'ar';
+      const lang = body.lang === 'en' ? 'en' : body.lang === 'ar' ? 'ar' : 'auto';
       const difficulty = ['easy', 'medium', 'hard'].indexOf(body.difficulty) >= 0 ? body.difficulty : 'medium';
 
       const parts = [];
