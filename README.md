@@ -60,3 +60,17 @@ Two providers are supported; the server picks one from env vars.
 
 Render free web services sleep after ~15 minutes idle; `.github/workflows/keep-warm.yml`
 pings `/health` every 10 minutes to keep it awake.
+
+## Accounts and cross-device sync
+
+Same server, same base URL. JSON in, JSON out. Tokens last 180 days.
+
+`POST /api/auth/signup` `{ "email": "...", "password": "..." }` -> `{ "ok": true, "user_id": 1, "token": "..." }`
+`POST /api/auth/login` `{ "email": "...", "password": "..." }` -> `{ "ok": true, "user_id": 1, "token": "..." }`
+`GET /api/data` with `Authorization: Bearer <token>` -> `{ "ok": true, "data": {...}, "updated_at": "..." }`
+`PUT /api/data` with `Authorization: Bearer <token>` and `{ "data": {...} }` -> `{ "ok": true, "updated_at": "..." }`
+
+`PUT` replaces the whole document (last write wins, max 2 MB), so a client should send its
+full state and can compare `updated_at` before writing. Needs `DATABASE_URL` (Postgres,
+currently a free Neon project) and `TOKEN_SECRET`; both answer `server_missing_database` /
+unsigned tokens without them.
