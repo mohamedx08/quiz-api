@@ -132,6 +132,37 @@ const RESPONSE_SCHEMA = {
   required: ['title', 'questions'],
 };
 
+// The sheet variant: each question says whether it came from the sheet or the AI,
+// and may carry a small figure description the app draws itself.
+const SHEET_SCHEMA = {
+  type: 'object',
+  properties: {
+    questions: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          q: { type: 'string' },
+          options: { type: 'array', items: { type: 'string' } },
+          answer: { type: 'integer' },
+          explain: { type: 'string' },
+          source: { type: 'string', enum: ['sheet', 'ai'] },
+          figure: {
+            type: 'object',
+            properties: {
+              type: { type: 'string', enum: ['axes', 'flow', 'cycle', 'tree', 'layers', 'labeled', 'table'] },
+              title: { type: 'string' },
+              labels: { type: 'array', items: { type: 'string' } },
+            },
+          },
+        },
+        required: ['q', 'options', 'answer', 'explain', 'source'],
+      },
+    },
+  },
+  required: ['questions'],
+};
+
 
 // Retry rate limits (429) after 3s and 8s, and provider overload (503/504) after 700ms and 1800ms.
 async function withRetry(fn) {
@@ -308,10 +339,10 @@ async function generateOpenAI(prompt, sourceText) {
 }
 
 // Quiz generation: Gemini first, Groq when Gemini is missing or fails. Returns { data, via }.
-async function generateQuiz(prompt, sourceText, parts) {
+async function generateQuiz(prompt, sourceText, parts, schemaOverride) {
   if (GEMINI_API_KEY) {
     try {
-      const data = await withRetry(() => callGemini(parts));
+      const data = await withRetry(() => callGemini(parts, schemaOverride));
       return { data: data, via: 'gemini' };
     } catch (e) {
       if (!OPENAI_API_KEY) throw e;
@@ -364,14 +395,14 @@ async function cacheSet(key, payload) {
   }
 }
 
-async function callGemini(parts) {
+async function callGemini(parts, schemaOverride) {
   const url = 'https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(MODEL) + ':generateContent';
   const payload = {
     contents: [{ role: 'user', parts: parts }],
     generationConfig: {
       temperature: 0.7,
       responseMimeType: 'application/json',
-      responseSchema: RESPONSE_SCHEMA,
+      responseSchema: schemaOverride || RESPONSE_SCHEMA,
       maxOutputTokens: 8192,
     },
   };
@@ -510,6 +541,24 @@ async function ensureSchema() {
   )`);
   await db().query(`CREATE UNIQUE INDEX IF NOT EXISTS classes_user_uid_idx ON classes (user_id, uid)`);
   await db().query(`CREATE INDEX IF NOT EXISTS classes_user_updated_idx ON classes (user_id, updated_at)`);
+  // newest-first reads for the conversation list, without a sort on every page
+  await db().query(`CREATE INDEX IF NOT EXISTS messages_pair_id_desc_idx ON messages (from_id, to_id, id DESC)`);
+  // his marks, so the same subjects and weights show on any phone
+  await db().query(`CREATE TABLE IF NOT EXISTS grades (
+    id bigserial PRIMARY KEY,
+    user_id bigint NOT NULL,
+    uid text NOT NULL,
+    subject text NOT NULL,
+    title text NOT NULL DEFAULT '',
+    kind text NOT NULL DEFAULT 'Quiz',
+    score numeric NOT NULL DEFAULT 0,
+    out_of numeric NOT NULL DEFAULT 100,
+    weight numeric NOT NULL DEFAULT 1,
+    deleted boolean NOT NULL DEFAULT false,
+    updated_at timestamptz NOT NULL DEFAULT now()
+  )`);
+  await db().query(`CREATE UNIQUE INDEX IF NOT EXISTS grades_user_uid_idx ON grades (user_id, uid)`);
+  await db().query(`CREATE INDEX IF NOT EXISTS grades_user_updated_idx ON grades (user_id, updated_at)`);
   schemaReady = true;
 }
 
@@ -950,6 +999,9 @@ async function handleAnalysis(req, res) {
     'Line 1: the one thing to focus on this week. Line 2: why, from these numbers. Line 3: one concrete step.',
     'Keep every line under 18 words. No greetings, no markdown.',
     'His topics and levels: ' + JSON.stringify(topics),
+    'His marks: ' + JSON.stringify(Array.isArray(body.grades) ? body.grades.slice(0, 12) : []),
+    'Overall mark: ' + (body.overall_grade == null ? 'unknown' : String(body.overall_grade).slice(0, 8)) + '%',
+    'When a subject is weak by its marks, say it needs the extra time this week.',
     'Hours this week: ' + hours + ', last week: ' + last + '. Quizzes taken: ' + quizzes + '. Streak: ' + streak + ' days.',
   ].join('\n');
 
@@ -974,6 +1026,201 @@ async function handleAnalysis(req, res) {
     : [];
   if (!lines.length) return json(res, 502, { ok: false, error: 'ai_empty' });
   return json(res, 200, { ok: true, lines: lines, provider: via });
+}
+
+
+/**
+ * His marks, on the server, page by page. Same shape as the classes sync.
+ *   GET  /api/grades?since=<iso>&limit=100&offset=0
+ *   POST /api/grades {grades:[{uid,subject,title,kind,score,out_of,weight,deleted,updated_at}]}
+ *   DELETE /api/grades {uid}
+ */
+async function handleGrades(req, res, url) {
+  const me = await requireUser(req, res);
+  if (!me) return;
+
+  if (req.method === 'GET') {
+    const since = String(url.searchParams.get('since') || '').trim();
+    const limit = Math.min(Math.max(Number(url.searchParams.get('limit') || 100) || 100, 1), 200);
+    const offset = Math.max(Number(url.searchParams.get('offset') || 0) || 0, 0);
+    const params = [me.id];
+    let where = 'user_id = $1';
+    if (since) {
+      params.push(since);
+      where += ` AND updated_at > $${params.length}`;
+    }
+    params.push(limit + 1, offset);
+    const rows = await db().query(
+      `SELECT uid, subject, title, kind, score, out_of, weight, deleted, updated_at
+       FROM grades WHERE ${where}
+       ORDER BY updated_at ASC
+       LIMIT $${params.length - 1} OFFSET $${params.length}`,
+      params
+    );
+    const hasMore = rows.rows.length > limit;
+    return json(res, 200, {
+      ok: true,
+      grades: rows.rows.slice(0, limit).map((r) => ({
+        uid: r.uid,
+        subject: r.subject,
+        title: r.title,
+        kind: r.kind,
+        score: Number(r.score),
+        out_of: Number(r.out_of),
+        weight: Number(r.weight),
+        deleted: r.deleted,
+        updated_at: r.updated_at,
+      })),
+      has_more: hasMore,
+      next_offset: hasMore ? offset + limit : null,
+    });
+  }
+
+  if (req.method === 'DELETE') {
+    const body = await readJson(req, res);
+    if (!body) return;
+    const uid = String(body.uid || '').trim();
+    if (!uid) return json(res, 400, { ok: false, error: 'need_uid' });
+    await db().query(
+      'UPDATE grades SET deleted = true, updated_at = now() WHERE user_id = $1 AND uid = $2',
+      [me.id, uid]
+    );
+    return json(res, 200, { ok: true });
+  }
+
+  const body = await readJson(req, res);
+  if (!body) return;
+  const list = Array.isArray(body.grades) ? body.grades : null;
+  if (!list) return json(res, 400, { ok: false, error: 'need_grades' });
+  if (list.length > 200) return json(res, 400, { ok: false, error: 'batch_too_large', max: 200 });
+  let saved = 0;
+  for (const g of list) {
+    if (!g || typeof g !== 'object') continue;
+    const uid = String(g.uid || '').trim().slice(0, 120);
+    const subject = String(g.subject || '').trim().slice(0, 120);
+    if (!uid || !subject) continue;
+    const score = Number(g.score);
+    const outOf = Number(g.out_of);
+    const weight = Number(g.weight);
+    await db().query(
+      `INSERT INTO grades (user_id, uid, subject, title, kind, score, out_of, weight, deleted, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, COALESCE($10::timestamptz, now()))
+       ON CONFLICT (user_id, uid) DO UPDATE SET
+         subject = EXCLUDED.subject, title = EXCLUDED.title, kind = EXCLUDED.kind,
+         score = EXCLUDED.score, out_of = EXCLUDED.out_of, weight = EXCLUDED.weight,
+         deleted = EXCLUDED.deleted, updated_at = EXCLUDED.updated_at
+       WHERE EXCLUDED.updated_at >= grades.updated_at`,
+      [me.id, uid, subject, String(g.title || '').slice(0, 160), String(g.kind || 'Quiz').slice(0, 40),
+       Number.isFinite(score) ? Math.min(Math.max(score, 0), 100000) : 0,
+       Number.isFinite(outOf) && outOf > 0 ? Math.min(outOf, 100000) : 100,
+       Number.isFinite(weight) && weight > 0 ? Math.min(weight, 100) : 1,
+       g.deleted === true, g.updated_at || null]
+    );
+    saved++;
+  }
+  return json(res, 200, { ok: true, saved: saved });
+}
+
+// POST /api/quiz-sheet: the questions already written in the sheet, turned into multiple choice
+// and explained, followed by extra questions on the same material. Each one says where it came
+// from, and may carry a small figure description the app draws itself.
+async function handleQuizSheet(req, res) {
+  if (APP_KEY && req.headers['x-api-key'] !== APP_KEY) {
+    return json(res, 401, { ok: false, error: 'unauthorized' });
+  }
+  if (!GEMINI_API_KEY && !OPENAI_API_KEY) {
+    return json(res, 503, { ok: false, error: 'server_missing_api_key', provider: PROVIDER });
+  }
+  let body;
+  try {
+    body = JSON.parse((await readBody(req)) || '{}');
+  } catch (e) {
+    return json(res, 400, { ok: false, error: 'invalid_json' });
+  }
+  const source = typeof body.text === 'string' ? body.text.trim() : '';
+  const sheet = Array.isArray(body.questions)
+    ? body.questions.map((q) => String(q || '').trim()).filter(Boolean).slice(0, 20)
+    : [];
+  if (!sheet.length) {
+    return json(res, 400, { ok: false, error: 'need_questions' });
+  }
+  const extra = Math.min(Math.max(parseInt(body.count, 10) || 4, 0), 20);
+  const lang = body.lang === 'en' ? 'en' : body.lang === 'ar' ? 'ar' : 'auto';
+  const langLine = lang === 'en'
+    ? 'Write in English.'
+    : lang === 'ar'
+    ? 'Write in Arabic (Egyptian-friendly Modern Standard Arabic is fine), keeping technical terms in English where that is how they are taught.'
+    : 'Write in the same language as the source material. Never translate it.';
+  const prompt = [
+    "You are a study assistant marking a student's sheet.",
+    "The sheet's own questions are listed below, exactly as they appear in the material.",
+    'For EACH of them write one multiple-choice question that keeps the wording as close as possible,',
+    'with 4 options, the index of the correct option, and a one-line explanation grounded in the source text.',
+    'Set "source": "sheet" on those.',
+    'Then write ' + extra + ' extra questions on the same material, in the same shape, with "source": "ai".',
+    langLine,
+    'Only when a question truly needs a picture to be understood, add a "figure" object:',
+    '{"type": one of axes|flow|cycle|tree|layers|labeled|table, "title": short, "labels": up to 5 short labels}.',
+    'Use "axes" for a chart, "flow" for steps in order, "cycle" for something that repeats,',
+    '"tree" for a classification, "layers" for levels, "labeled" for a labelled structure, "table" for values.',
+    'Never add a figure to a question that does not need one, and never describe an image you cannot draw this way.',
+    '',
+    'SHEET QUESTIONS:',
+    sheet.map((q, i) => (i + 1) + '. ' + q).join('\n'),
+  ].join('\n');
+
+  const started = Date.now();
+  try {
+    const gen = await generateQuiz(
+      prompt,
+      source,
+      [{ text: prompt + '\n\n--- SOURCE START ---\n' + source.slice(0, 300000) + '\n--- SOURCE END ---' }],
+      SHEET_SCHEMA
+    );
+    const raw = gen.data && Array.isArray(gen.data.questions) ? gen.data.questions : [];
+    const questions = raw.slice(0, sheet.length + extra).map((q, i) => {
+      const options = (q.options || []).slice(0, 4).map((o) => String(o).trim());
+      let answer = Number(q.answer);
+      if (!(answer >= 0 && answer < options.length)) answer = 0;
+      const fig = q.figure && typeof q.figure === 'object' ? q.figure : null;
+      const type = fig && ['axes', 'flow', 'cycle', 'tree', 'layers', 'labeled', 'table'].indexOf(String(fig.type)) >= 0
+        ? String(fig.type) : '';
+      const out = {
+        id: i + 1,
+        q: String(q.q || '').trim(),
+        options: options,
+        answer: answer,
+        explain: String(q.explain || '').trim(),
+        source: q.source === 'sheet' ? 'sheet' : 'ai',
+      };
+      if (type) {
+        out.figure = {
+          type: type,
+          title: String(fig.title || '').slice(0, 60),
+          labels: Array.isArray(fig.labels) ? fig.labels.slice(0, 5).map((l) => String(l).slice(0, 28)) : [],
+        };
+      }
+      return out;
+    }).filter((q) => q.q.length > 0 && q.options.length >= 2);
+    if (!questions.length) {
+      return json(res, 502, { ok: false, error: 'bad_shape' });
+    }
+    return json(res, 200, {
+      ok: true,
+      count: questions.length,
+      model: gen.via === 'gemini' ? MODEL : OPENAI_MODEL,
+      provider: gen.via,
+      ms: Date.now() - started,
+      questions: questions,
+    });
+  } catch (e) {
+    const busy = isRateLimitError(e);
+    return json(res, busy ? 503 : 502, {
+      ok: false,
+      error: busy ? 'busy' : (e.message || 'gemini_failed'),
+      detail: e.detail || undefined,
+    });
+  }
 }
 
 async function handleMessages(req, res, url) {
@@ -1414,7 +1661,7 @@ const server = http.createServer(async (req, res) => {
         fallback_model: OPENAI_API_KEY ? OPENAI_MODEL : null,
         key_configured: Boolean(GEMINI_API_KEY) || Boolean(OPENAI_API_KEY),
         database_configured: Boolean(DATABASE_URL),
-        usage: 'POST /api/quiz {text} or {file:{mime,base64}} + optional count, lang, difficulty; accounts: /api/auth/signup {email,password,username}, /api/auth/login, /api/auth/username, /api/users/search?q=, /api/friends, /api/messages; planner: POST /api/plan {tasks, free_days, classes, hours_per_day}, POST /api/plan/suggest {plan, preferences}; classes: GET/POST/DELETE /api/classes; analysis: POST /api/analysis',
+        usage: 'POST /api/quiz {text} or {file:{mime,base64}} + optional count, lang, difficulty; accounts: /api/auth/signup {email,password,username}, /api/auth/login, /api/auth/username, /api/users/search?q=, /api/friends, /api/messages; planner: POST /api/plan {tasks, free_days, classes, hours_per_day}, POST /api/plan/suggest {plan, preferences}; classes: GET/POST/DELETE /api/classes; grades: GET/POST/DELETE /api/grades; sheets: POST /api/quiz-sheet {text, questions, count}; analysis: POST /api/analysis',
       });
     }
 
@@ -1455,8 +1702,17 @@ const server = http.createServer(async (req, res) => {
       return await handlePlanSuggest(req, res);
     }
 
+    if ((req.method === 'GET' || req.method === 'POST' || req.method === 'DELETE')
+        && url.pathname === '/api/grades') {
+      return await handleGrades(req, res, url);
+    }
+
     if (req.method === 'POST' && url.pathname === '/api/analysis') {
       return await handleAnalysis(req, res);
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/quiz-sheet') {
+      return await handleQuizSheet(req, res);
     }
 
     if (req.method === 'POST' && url.pathname === '/api/quiz-pdf') {
