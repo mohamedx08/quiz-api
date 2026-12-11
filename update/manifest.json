@@ -1,6 +1,6 @@
 {
-  "versionCode": 35,
-  "versionName": "3.12",
+  "versionCode": 38,
+  "versionName": "3.22",
   "apkUrl": "https://github.com/mohamedx08/quiz-api/releases/latest/download/StudyTime.apk",
-  "notes": "Solve mode with AI marking and photo proof, sheet + AI questions with diagrams, grades, plan suggestions, weekly analysis."
+  "notes": "All-English interface, new palette, auto sign-out if the account is removed, sheet + AI questions with diagrams, grades, plan suggestions, weekly analysis."
 }
