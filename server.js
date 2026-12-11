@@ -133,19 +133,19 @@ const RESPONSE_SCHEMA = {
 };
 
 
-// Retry only on provider rate limits (429): two extra attempts, 3s and 8s apart.
+// Retry rate limits (429) after 3s and 8s, and provider overload (503/504) after 700ms and 1800ms.
 async function withRetry(fn) {
-  const delays = [3000, 8000];
   let lastErr;
-  for (let attempt = 0; attempt <= delays.length; attempt++) {
+  for (let attempt = 0; attempt <= 2; attempt++) {
     try {
       return await fn();
     } catch (e) {
       lastErr = e;
       const msg = String((e && e.message) || '');
       const isRateLimited = msg === 'provider_429' || msg === 'gemini_429';
-      if (!isRateLimited || attempt === delays.length) break;
-      await new Promise((r) => setTimeout(r, delays[attempt]));
+      const isBusy = msg === 'gemini_503' || msg === 'gemini_504' || msg === 'provider_503' || msg === 'provider_504';
+      if ((!isRateLimited && !isBusy) || attempt === 2) break;
+      await new Promise((r) => setTimeout(r, isRateLimited ? [3000, 8000][attempt] : [700, 1800][attempt]));
     }
   }
   throw lastErr;
@@ -209,7 +209,7 @@ async function callGeminiJson(system, userPrompt, opts) {
 async function callAIJson(system, userPrompt, opts) {
   if (GEMINI_API_KEY) {
     try {
-      const data = await callGeminiJson(system, userPrompt, opts);
+      const data = await withRetry(() => callGeminiJson(system, userPrompt, opts));
       return { data: data, via: 'gemini' };
     } catch (e) {
       if (!OPENAI_API_KEY) throw e;
