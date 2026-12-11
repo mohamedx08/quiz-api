@@ -35,7 +35,8 @@ const DATABASE_URL = process.env.DATABASE_URL || '';
 const TOKEN_SECRET = process.env.TOKEN_SECRET || 'set-TOKEN_SECRET-in-env';
 const TOKEN_TTL_MS = 1000 * 60 * 60 * 24 * 180;
 const APP_KEY = process.env.APP_KEY || '';
-const MAX_BODY = 14 * 1024 * 1024;
+const MAX_BODY = 21 * 1024 * 1024;
+const MAX_PDF_BYTES = 15 * 1024 * 1024;
 
 const ALLOWED_MIME = new Set([
   'application/pdf',
@@ -279,6 +280,38 @@ function readToken(header) {
   return { userId: Number(parts[0]) };
 }
 
+
+// ---------- pdf text extraction ----------
+async function extractPdfText(base64) {
+  const buf = Buffer.from(String(base64 || ''), 'base64');
+  if (!buf.length) { const e = new Error('empty_file'); throw e; }
+  if (buf.length > MAX_PDF_BYTES) { const e = new Error('file_too_large'); throw e; }
+  const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
+  const doc = await pdfjs.getDocument({
+    data: new Uint8Array(buf),
+    useSystemFonts: true,
+    disableFontFace: true,
+    isEvalSupported: false,
+  }).promise;
+  const pages = [];
+  const maxPages = Math.min(doc.numPages, 80);
+  for (let i = 1; i <= maxPages; i++) {
+    const page = await doc.getPage(i);
+    const tc = await page.getTextContent();
+    const txt = tc.items.map((it) => it.str || '').join(' ');
+    pages.push(txt);
+  }
+  return pages.join('\n').replace(/[ \t]+/g, ' ').trim();
+}
+
+function textQuality(text) {
+  const chars = text.length;
+  if (!chars) return { chars: 0, letters: 0, pua: 0, ratio: 0, puaRatio: 0 };
+  const letters = (text.match(/[\p{L}]/gu) || []).length;
+  const pua = (text.match(/[\uE000-\uF8FF]/g) || []).length;
+  return { chars, letters, pua, ratio: letters / chars, puaRatio: pua / chars };
+}
+
 async function handleAuth(req, res, pathname) {
   if (!DATABASE_URL) return json(res, 503, { ok: false, error: 'server_missing_database' });
   let body;
@@ -368,6 +401,74 @@ const server = http.createServer(async (req, res) => {
 
     if ((req.method === 'GET' || req.method === 'PUT' || req.method === 'POST') && url.pathname === '/api/data') {
       return await handleData(req, res);
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/quiz-pdf') {
+      if (APP_KEY && req.headers['x-api-key'] !== APP_KEY) {
+        return json(res, 401, { ok: false, error: 'unauthorized' });
+      }
+      if (PROVIDER === 'openai' ? !OPENAI_API_KEY : !GEMINI_API_KEY) {
+        return json(res, 503, { ok: false, error: 'server_missing_api_key', provider: PROVIDER });
+      }
+      let body;
+      try {
+        body = JSON.parse((await readBody(req)) || '{}');
+      } catch (e) {
+        return json(res, 400, { ok: false, error: 'invalid_json' });
+      }
+      const mime = String((body.file && body.file.mime) || '').toLowerCase();
+      if (!body.file || !body.file.base64) return json(res, 400, { ok: false, error: 'need_file' });
+      if (mime && mime !== 'application/pdf') return json(res, 415, { ok: false, error: 'unsupported_file_type', mime });
+      let text;
+      try {
+        text = await extractPdfText(body.file.base64);
+      } catch (e) {
+        const code = e && e.message ? e.message : 'pdf_failed';
+        const status = code === 'file_too_large' ? 413 : 400;
+        return json(res, status, { ok: false, error: code });
+      }
+      const q = textQuality(text);
+      if (q.chars < 200) {
+        return json(res, 422, { ok: false, error: 'no_text_layer', chars: q.chars });
+      }
+      if (q.puaRatio > 0.02 || q.ratio < 0.35) {
+        return json(res, 422, {
+          ok: false,
+          error: 'text_layer_unreadable',
+          chars: q.chars,
+          letters_ratio: Number(q.ratio.toFixed(3)),
+          hint: 'the PDF has no usable text mapping; send page photos instead',
+        });
+      }
+      const count = Math.min(Math.max(parseInt(body.count, 10) || 10, 1), 30);
+      const lang = body.lang === 'en' ? 'en' : body.lang === 'ar' ? 'ar' : 'auto';
+      const difficulty = ['easy', 'medium', 'hard'].indexOf(body.difficulty) >= 0 ? body.difficulty : 'medium';
+      const started = Date.now();
+      try {
+        const prompt = buildPrompt({ count, lang, difficulty, hasFile: false });
+        const result = PROVIDER === 'openai'
+          ? await callOpenAI(prompt, text)
+          : await callGemini([{ text: prompt }, { text: '--- SOURCE START ---\n' + text.slice(0, 300000) + '\n--- SOURCE END ---' }]);
+        const questions = result.questions.slice(0, count).map((item, i) => ({
+          id: i + 1,
+          q: String(item.q || '').trim(),
+          options: (item.options || []).slice(0, 4).map((o) => String(o).trim()),
+          answer: Number(item.answer),
+          explain: String(item.explain || '').trim(),
+        }));
+        return json(res, 200, {
+          ok: true,
+          title: result.title || body.title || 'Quiz',
+          count: questions.length,
+          model: PROVIDER === 'openai' ? OPENAI_MODEL : MODEL,
+          provider: PROVIDER,
+          ms: Date.now() - started,
+          chars: q.chars,
+          questions,
+        });
+      } catch (e) {
+        return json(res, 502, { ok: false, error: e.message || 'generation_failed', detail: e.detail || undefined });
+      }
     }
 
     if (req.method === 'POST' && url.pathname === '/api/quiz') {
