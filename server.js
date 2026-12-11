@@ -56,7 +56,7 @@ function json(res, code, obj) {
     'content-type': 'application/json; charset=utf-8',
     'content-length': Buffer.byteLength(body),
     'access-control-allow-origin': '*',
-    'access-control-allow-headers': 'content-type, x-api-key',
+    'access-control-allow-headers': 'content-type, x-api-key, authorization',
     'access-control-allow-methods': 'GET, POST, OPTIONS',
   });
   res.end(body);
@@ -347,6 +347,22 @@ async function ensureSchema() {
     data jsonb NOT NULL DEFAULT '{}'::jsonb,
     updated_at timestamptz NOT NULL DEFAULT now()
   )`);
+  await db().query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS username text`);
+  await db().query(`CREATE UNIQUE INDEX IF NOT EXISTS users_username_lower_idx ON users (lower(username)) WHERE username IS NOT NULL`);
+  await db().query(`CREATE TABLE IF NOT EXISTS friends (
+    user_id bigint NOT NULL,
+    friend_id bigint NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (user_id, friend_id)
+  )`);
+  await db().query(`CREATE TABLE IF NOT EXISTS messages (
+    id bigserial PRIMARY KEY,
+    from_id bigint NOT NULL,
+    to_id bigint NOT NULL,
+    body text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now()
+  )`);
+  await db().query(`CREATE INDEX IF NOT EXISTS messages_pair_idx ON messages (from_id, to_id, id)`);
   schemaReady = true;
 }
 
@@ -423,6 +439,9 @@ function textQuality(text) {
   return { chars, letters, pua, ratio: letters / chars, puaRatio: pua / chars };
 }
 
+const USERNAME_RE = /^[A-Za-z0-9_]{3,20}$/;
+const USERNAME_RULE = '3-20 chars: letters, numbers, underscore';
+
 async function handleAuth(req, res, pathname) {
   if (!DATABASE_URL) return json(res, 503, { ok: false, error: 'server_missing_database' });
   let body;
@@ -433,25 +452,35 @@ async function handleAuth(req, res, pathname) {
   }
   const email = String(body.email || '').trim().toLowerCase();
   const password = String(body.password || '');
+  const username = String(body.username || '').trim();
   if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return json(res, 400, { ok: false, error: 'invalid_email' });
   if (password.length < 6) return json(res, 400, { ok: false, error: 'password_too_short' });
   await ensureSchema();
   if (pathname === '/api/auth/signup') {
+    if (!USERNAME_RE.test(username)) return json(res, 400, { ok: false, error: 'invalid_username', rule: USERNAME_RULE });
     const exists = await db().query('SELECT id FROM users WHERE email = $1', [email]);
     if (exists.rows.length) return json(res, 409, { ok: false, error: 'email_taken' });
-    const ins = await db().query(
-      'INSERT INTO users (email, pass_hash) VALUES ($1, $2) RETURNING id',
-      [email, hashPassword(password)]
-    );
+    const taken = await db().query('SELECT id FROM users WHERE lower(username) = lower($1)', [username]);
+    if (taken.rows.length) return json(res, 409, { ok: false, error: 'username_taken' });
+    let ins;
+    try {
+      ins = await db().query(
+        'INSERT INTO users (email, pass_hash, username) VALUES ($1, $2, $3) RETURNING id, username',
+        [email, hashPassword(password), username]
+      );
+    } catch (e) {
+      if (String(e.code) === '23505') return json(res, 409, { ok: false, error: 'username_taken' });
+      throw e;
+    }
     const id = ins.rows[0].id;
-    return json(res, 200, { ok: true, user_id: id, token: makeToken(id) });
+    return json(res, 200, { ok: true, user_id: id, username: ins.rows[0].username, token: makeToken(id) });
   }
-  const row = await db().query('SELECT id, pass_hash FROM users WHERE email = $1', [email]);
+  const row = await db().query('SELECT id, pass_hash, username FROM users WHERE email = $1', [email]);
   if (!row.rows.length || !checkPassword(password, row.rows[0].pass_hash)) {
     return json(res, 401, { ok: false, error: 'wrong_email_or_password' });
   }
   const id = row.rows[0].id;
-  return json(res, 200, { ok: true, user_id: id, token: makeToken(id) });
+  return json(res, 200, { ok: true, user_id: id, username: row.rows[0].username || null, token: makeToken(id) });
 }
 
 async function handleData(req, res) {
@@ -482,6 +511,150 @@ async function handleData(req, res) {
   return json(res, 200, { ok: true, updated_at: up.rows[0].updated_at });
 }
 
+// ---------- social: usernames, friends, messages ----------
+async function requireUser(req, res) {
+  if (!DATABASE_URL) { json(res, 503, { ok: false, error: 'server_missing_database' }); return null; }
+  const auth = readToken(req.headers.authorization);
+  if (!auth) { json(res, 401, { ok: false, error: 'invalid_or_expired_token' }); return null; }
+  await ensureSchema();
+  const row = await db().query('SELECT id, username FROM users WHERE id = $1', [auth.userId]);
+  if (!row.rows.length) { json(res, 404, { ok: false, error: 'user_not_found' }); return null; }
+  return row.rows[0];
+}
+
+async function readJson(req, res) {
+  try {
+    return JSON.parse((await readBody(req)) || '{}');
+  } catch (e) {
+    json(res, 400, { ok: false, error: 'invalid_json' });
+    return null;
+  }
+}
+
+async function handleSetUsername(req, res) {
+  const me = await requireUser(req, res);
+  if (!me) return;
+  const body = await readJson(req, res);
+  if (!body) return;
+  const username = String(body.username || '').trim();
+  if (!USERNAME_RE.test(username)) return json(res, 400, { ok: false, error: 'invalid_username', rule: USERNAME_RULE });
+  const taken = await db().query('SELECT id FROM users WHERE lower(username) = lower($1) AND id <> $2', [username, me.id]);
+  if (taken.rows.length) return json(res, 409, { ok: false, error: 'username_taken' });
+  try {
+    await db().query('UPDATE users SET username = $1, updated_at = now() WHERE id = $2', [username, me.id]);
+  } catch (e) {
+    if (String(e.code) === '23505') return json(res, 409, { ok: false, error: 'username_taken' });
+    throw e;
+  }
+  return json(res, 200, { ok: true, username: username });
+}
+
+async function handleUsers(req, res, url) {
+  const me = await requireUser(req, res);
+  if (!me) return;
+  const q = String(url.searchParams.get('q') || '').trim();
+  if (!q) return json(res, 400, { ok: false, error: 'need_query' });
+  const rows = await db().query(
+    `SELECT u.username,
+            EXISTS (SELECT 1 FROM friends f WHERE f.user_id = $1 AND f.friend_id = u.id) AS is_friend
+     FROM users u
+     WHERE u.username IS NOT NULL AND u.id <> $1 AND position(lower($2) in lower(u.username)) > 0
+     ORDER BY (lower(u.username) = lower($2)) DESC, length(u.username), lower(u.username)
+     LIMIT 20`,
+    [me.id, q]
+  );
+  return json(res, 200, {
+    ok: true,
+    query: q,
+    users: rows.rows.map((r) => ({ username: r.username, is_friend: r.is_friend })),
+  });
+}
+
+async function handleFriends(req, res) {
+  const me = await requireUser(req, res);
+  if (!me) return;
+  if (req.method === 'GET') {
+    const rows = await db().query(
+      'SELECT u.username FROM friends f JOIN users u ON u.id = f.friend_id WHERE f.user_id = $1 ORDER BY lower(u.username)',
+      [me.id]
+    );
+    return json(res, 200, { ok: true, me: me.username || null, friends: rows.rows.map((r) => r.username) });
+  }
+  const body = await readJson(req, res);
+  if (!body) return;
+  const username = String(body.username || '').trim();
+  if (!username) return json(res, 400, { ok: false, error: 'need_username' });
+  const target = await db().query('SELECT id, username FROM users WHERE lower(username) = lower($1)', [username]);
+  if (!target.rows.length) return json(res, 404, { ok: false, error: 'user_not_found' });
+  const other = target.rows[0];
+  if (other.id === me.id) return json(res, 400, { ok: false, error: 'cannot_add_self' });
+  await db().query(
+    'INSERT INTO friends (user_id, friend_id) VALUES ($1, $2), ($2, $1) ON CONFLICT DO NOTHING',
+    [me.id, other.id]
+  );
+  return json(res, 200, { ok: true, friend: other.username });
+}
+
+async function handleMessages(req, res, url) {
+  const me = await requireUser(req, res);
+  if (!me) return;
+  if (req.method === 'GET') {
+    const withName = String(url.searchParams.get('with') || '').trim();
+    if (!withName) return json(res, 400, { ok: false, error: 'need_with_username' });
+    const target = await db().query('SELECT id, username FROM users WHERE lower(username) = lower($1)', [withName]);
+    if (!target.rows.length) return json(res, 404, { ok: false, error: 'user_not_found' });
+    const other = target.rows[0];
+    const after = Number(url.searchParams.get('after') || 0) || 0;
+    const limit = Math.min(Math.max(Number(url.searchParams.get('limit') || 100) || 100, 1), 200);
+    const rows = await db().query(
+      `SELECT m.id, m.body, m.created_at, fu.username AS from_username, tu.username AS to_username
+       FROM messages m
+       JOIN users fu ON fu.id = m.from_id
+       JOIN users tu ON tu.id = m.to_id
+       WHERE m.id > $1 AND ((m.from_id = $2 AND m.to_id = $3) OR (m.from_id = $3 AND m.to_id = $2))
+       ORDER BY m.id ASC
+       LIMIT $4`,
+      [after, me.id, other.id, limit]
+    );
+    return json(res, 200, {
+      ok: true,
+      me: me.username || null,
+      with: other.username,
+      messages: rows.rows.map((r) => ({
+        id: Number(r.id),
+        from: r.from_username,
+        to: r.to_username,
+        body: r.body,
+        at: r.created_at,
+      })),
+    });
+  }
+  const body = await readJson(req, res);
+  if (!body) return;
+  const toName = String(body.to_username || '').trim();
+  const text = String(body.body == null ? '' : body.body);
+  if (!toName) return json(res, 400, { ok: false, error: 'need_to_username' });
+  if (!text.trim()) return json(res, 400, { ok: false, error: 'empty_body' });
+  if (text.length > 2000) return json(res, 400, { ok: false, error: 'message_too_long', max: 2000 });
+  const target = await db().query('SELECT id, username FROM users WHERE lower(username) = lower($1)', [toName]);
+  if (!target.rows.length) return json(res, 404, { ok: false, error: 'user_not_found' });
+  const other = target.rows[0];
+  if (other.id === me.id) return json(res, 400, { ok: false, error: 'cannot_message_self' });
+  const fr = await db().query('SELECT 1 FROM friends WHERE user_id = $1 AND friend_id = $2', [me.id, other.id]);
+  if (!fr.rows.length) return json(res, 403, { ok: false, error: 'not_friends' });
+  const ins = await db().query(
+    'INSERT INTO messages (from_id, to_id, body) VALUES ($1, $2, $3) RETURNING id, created_at',
+    [me.id, other.id, text]
+  );
+  return json(res, 200, {
+    ok: true,
+    id: Number(ins.rows[0].id),
+    at: ins.rows[0].created_at,
+    from: me.username || null,
+    to: other.username,
+  });
+}
+
 const server = http.createServer(async (req, res) => {
   try {
     if (req.method === 'OPTIONS') {
@@ -502,7 +675,7 @@ const server = http.createServer(async (req, res) => {
         model: PROVIDER === 'openai' ? OPENAI_MODEL : MODEL,
         key_configured: PROVIDER === 'openai' ? Boolean(OPENAI_API_KEY) : Boolean(GEMINI_API_KEY),
         database_configured: Boolean(DATABASE_URL),
-        usage: 'POST /api/quiz {text} or {file:{mime,base64}} + optional count, lang, difficulty',
+        usage: 'POST /api/quiz {text} or {file:{mime,base64}} + optional count, lang, difficulty; accounts: /api/auth/signup {email,password,username}, /api/auth/login, /api/auth/username, /api/users/search?q=, /api/friends, /api/messages',
       });
     }
 
@@ -512,6 +685,22 @@ const server = http.createServer(async (req, res) => {
 
     if ((req.method === 'GET' || req.method === 'PUT' || req.method === 'POST') && url.pathname === '/api/data') {
       return await handleData(req, res);
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/auth/username') {
+      return await handleSetUsername(req, res);
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/users/search') {
+      return await handleUsers(req, res, url);
+    }
+
+    if ((req.method === 'GET' || req.method === 'POST') && url.pathname === '/api/friends') {
+      return await handleFriends(req, res);
+    }
+
+    if ((req.method === 'GET' || req.method === 'POST') && url.pathname === '/api/messages') {
+      return await handleMessages(req, res, url);
     }
 
     if (req.method === 'POST' && url.pathname === '/api/quiz-pdf') {
