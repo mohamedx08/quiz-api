@@ -1,6 +1,6 @@
 {
-  "versionCode": 17,
-  "versionName": "2.6",
+  "versionCode": 18,
+  "versionName": "2.7",
   "apkUrl": "https://github.com/mohamedx08/quiz-api/releases/latest/download/StudyTime.apk",
-  "notes": "New home layout: Next up first|Ask Gemini inside a session|Faster, cleaner"
+  "notes": "New home layout: Next up first|Ask Gemini inside a session|Add your own classes in Schedule"
 }
