@@ -1,6 +1,6 @@
 {
-  "versionCode": 45,
-  "versionName": "3.3",
+  "versionCode": 46,
+  "versionName": "3.31",
   "apkUrl": "https://github.com/mohamedx08/quiz-api/releases/latest/download/StudyTime.apk",
-  "notes": "Full redesign of all 12 screens, in-app Ask Gemini chat, sheet + AI questions with diagrams, grades, plan suggestions, weekly analysis, all-English interface."
+  "notes": "Full redesign of all 12 screens, in-app Ask Gemini chat, per-account local storage (a new account never sees the previous one's data), sheet + AI questions with diagrams, grades, plan suggestions, weekly analysis, all-English interface."
 }
