@@ -469,6 +469,7 @@ const server = http.createServer(async (req, res) => {
           provider: PROVIDER,
           ms: Date.now() - started,
           chars: q.chars,
+          text: text.slice(0, 200000),
           questions,
         });
       } catch (e) {
