@@ -287,11 +287,16 @@ async function extractPdfText(base64) {
   if (!buf.length) { const e = new Error('empty_file'); throw e; }
   if (buf.length > MAX_PDF_BYTES) { const e = new Error('file_too_large'); throw e; }
   const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
+  const path = require('path');
+  const pdfjsRoot = path.dirname(require.resolve('pdfjs-dist/package.json'));
   const doc = await pdfjs.getDocument({
     data: new Uint8Array(buf),
     useSystemFonts: true,
     disableFontFace: true,
     isEvalSupported: false,
+    cMapUrl: path.join(pdfjsRoot, 'cmaps') + '/',
+    cMapPacked: true,
+    standardFontDataUrl: path.join(pdfjsRoot, 'standard_fonts') + '/',
   }).promise;
   const pages = [];
   const maxPages = Math.min(doc.numPages, 80);
