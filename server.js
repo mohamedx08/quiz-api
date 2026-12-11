@@ -481,6 +481,102 @@ async function callOpenAI(prompt, sourceText, modelOverride) {
 }
 
 
+
+// ---------- the in-app chat ----------
+const ASK_SYSTEM = 'You are Study Time, a study helper inside a student app. Answer briefly and clearly, in the same language as the question. Use short paragraphs or a few bullets. Never invent facts; if you are unsure, say so.';
+
+// Simple per-IP guard so one device cannot hammer the AI endpoints.
+const askHits = new Map();
+function askThrottle(ip) {
+  const now = Date.now();
+  const windowMs = 60000;
+  const max = 20;
+  const key = String(ip || 'unknown');
+  const arr = (askHits.get(key) || []).filter((t) => now - t < windowMs);
+  if (arr.length >= max) return Math.ceil((windowMs - (now - arr[0])) / 1000);
+  arr.push(now);
+  askHits.set(key, arr);
+  if (askHits.size > 5000) askHits.clear();
+  return 0;
+}
+
+async function askOpenAI(question, history) {
+  const messages = [{ role: 'system', content: ASK_SYSTEM }]
+    .concat(history)
+    .concat([{ role: 'user', content: question }]);
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), 30000);
+  try {
+    const r = await fetch(OPENAI_BASE_URL.replace(/\/$/, '') + '/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer ' + OPENAI_API_KEY },
+      body: JSON.stringify({ model: OPENAI_MODEL, temperature: 0.4, messages: messages }),
+      signal: ac.signal,
+    });
+    const text = await r.text();
+    if (!r.ok) {
+      const err = new Error('provider_' + r.status);
+      err.detail = text.slice(0, 800);
+      throw err;
+    }
+    const data = JSON.parse(text);
+    const out = data.choices && data.choices[0] && data.choices[0].message ? data.choices[0].message.content : '';
+    if (!out || !out.trim()) throw new Error('empty_response');
+    return out.trim();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function askGemini(question, history) {
+  const contents = history.map((m) => ({
+    role: m.role === 'assistant' ? 'model' : 'user',
+    parts: [{ text: m.content }],
+  }));
+  contents.push({ role: 'user', parts: [{ text: question }] });
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), 30000);
+  try {
+    const r = await fetch('https://generativelanguage.googleapis.com/v1beta/models/'
+      + encodeURIComponent(MODEL) + ':generateContent', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-goog-api-key': GEMINI_API_KEY },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: ASK_SYSTEM }] },
+        contents: contents,
+        generationConfig: { temperature: 0.4, maxOutputTokens: 2048 },
+      }),
+      signal: ac.signal,
+    });
+    const text = await r.text();
+    if (!r.ok) {
+      const err = new Error('gemini_' + r.status);
+      err.detail = text.slice(0, 800);
+      throw err;
+    }
+    const data = JSON.parse(text);
+    const parts = data.candidates && data.candidates[0] && data.candidates[0].content
+      ? data.candidates[0].content.parts : null;
+    const out = Array.isArray(parts) ? parts.map((p) => p.text || '').join('') : '';
+    if (!out.trim()) throw new Error('empty_response');
+    return out.trim();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Gemini first, Groq when Gemini is missing, overloaded or broken.
+async function askAI(question, history) {
+  if (GEMINI_API_KEY) {
+    try {
+      return { answer: await withRetry(() => askGemini(question, history)), via: 'gemini' };
+    } catch (e) {
+      if (!OPENAI_API_KEY) throw e;
+    }
+  }
+  return { answer: await askOpenAI(question, history), via: 'groq' };
+}
+
 // ---------- accounts + sync ----------
 let pool = null;
 let schemaReady = false;
@@ -1661,7 +1757,7 @@ const server = http.createServer(async (req, res) => {
         fallback_model: OPENAI_API_KEY ? OPENAI_MODEL : null,
         key_configured: Boolean(GEMINI_API_KEY) || Boolean(OPENAI_API_KEY),
         database_configured: Boolean(DATABASE_URL),
-        usage: 'POST /api/quiz {text} or {file:{mime,base64}} + optional count, lang, difficulty; accounts: /api/auth/signup {email,password,username}, /api/auth/login, /api/auth/username, /api/users/search?q=, /api/friends, /api/messages; planner: POST /api/plan {tasks, free_days, classes, hours_per_day}, POST /api/plan/suggest {plan, preferences}; classes: GET/POST/DELETE /api/classes; grades: GET/POST/DELETE /api/grades; sheets: POST /api/quiz-sheet {text, questions, count}; analysis: POST /api/analysis',
+        usage: 'POST /api/quiz {text} or {file:{mime,base64}} + optional count, lang, difficulty; accounts: /api/auth/signup {email,password,username}, /api/auth/login, /api/auth/username, /api/users/search?q=, /api/friends, /api/messages; planner: POST /api/plan {tasks, free_days, classes, hours_per_day}, POST /api/plan/suggest {plan, preferences}; classes: GET/POST/DELETE /api/classes; grades: GET/POST/DELETE /api/grades; sheets: POST /api/quiz-sheet {text, questions, count}; analysis: POST /api/analysis; chat: POST /api/ask {question, history}',
       });
     }
 
@@ -1907,6 +2003,53 @@ const server = http.createServer(async (req, res) => {
         return json(res, busy ? 503 : 502, {
           ok: false,
           error: busy ? 'busy' : (e.message || 'gemini_failed'),
+          detail: e.detail || undefined,
+        });
+      }
+    }
+
+
+    // POST /api/ask: one question, one answer, for the chat inside the app
+    if (req.method === 'POST' && url.pathname === '/api/ask') {
+      if (APP_KEY && req.headers['x-api-key'] !== APP_KEY) {
+        return json(res, 401, { ok: false, error: 'unauthorized' });
+      }
+      if (!GEMINI_API_KEY && !OPENAI_API_KEY) {
+        return json(res, 503, { ok: false, error: 'server_missing_api_key', provider: PROVIDER });
+      }
+      const wait = askThrottle(req.socket && req.socket.remoteAddress);
+      if (wait) return json(res, 429, { ok: false, error: 'slow_down', retry_after_seconds: wait });
+      let body;
+      try {
+        body = JSON.parse((await readBody(req)) || '{}');
+      } catch (e) {
+        return json(res, 400, { ok: false, error: 'invalid_json' });
+      }
+      const question = typeof body.question === 'string' ? body.question.trim().slice(0, 4000) : '';
+      if (!question) {
+        return json(res, 400, { ok: false, error: 'need_question' });
+      }
+      const history = Array.isArray(body.history)
+        ? body.history.slice(-12).map((m) => ({
+          role: m && m.role === 'assistant' ? 'assistant' : 'user',
+          content: String((m && m.content) || '').slice(0, 4000),
+        })).filter((m) => m.content.length > 0)
+        : [];
+      const started = Date.now();
+      try {
+        const ai = await askAI(question, history);
+        return json(res, 200, {
+          ok: true,
+          answer: ai.answer,
+          model: ai.via === 'gemini' ? MODEL : OPENAI_MODEL,
+          provider: ai.via,
+          ms: Date.now() - started,
+        });
+      } catch (e) {
+        const busy = isRateLimitError(e);
+        return json(res, busy ? 503 : 502, {
+          ok: false,
+          error: busy ? 'busy' : (e.message || 'ask_failed'),
           detail: e.detail || undefined,
         });
       }
