@@ -1,13 +1,16 @@
 {
   "name": "quiz-api",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
-  "description": "Turns a lecture or problem sheet into quiz questions using Gemini",
+  "description": "Quiz generation, accounts and cross-device sync for the study app",
   "main": "server.js",
   "scripts": {
     "start": "node server.js"
   },
   "engines": {
     "node": ">=20"
+  },
+  "dependencies": {
+    "pg": "^8.13.1"
   }
 }
