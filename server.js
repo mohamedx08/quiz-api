@@ -28,6 +28,8 @@ const MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
 const OPENAI_API_KEY = process.env.OPENAI_API_KEY || process.env.GROQ_API_KEY || '';
 const OPENAI_BASE_URL = process.env.OPENAI_BASE_URL || 'https://api.groq.com/openai/v1';
 const OPENAI_MODEL = process.env.OPENAI_MODEL || 'llama-3.3-70b-versatile';
+const OPENAI_FALLBACK_MODEL = process.env.OPENAI_FALLBACK_MODEL || 'openai/gpt-oss-20b';
+const CACHE_TTL_DAYS = 7;
 const PROVIDER = process.env.AI_PROVIDER || (GEMINI_API_KEY ? 'gemini' : (OPENAI_API_KEY ? 'openai' : 'gemini'));
 
 // Accounts + cross-device sync. Needs DATABASE_URL (Postgres). Endpoints answer 503 until it is set.
@@ -154,6 +156,72 @@ function isRateLimitError(e) {
   return msg === 'provider_429' || msg === 'gemini_429';
 }
 
+
+// Try the primary model, then the fallback model when the primary is rate limited.
+async function generateOpenAI(prompt, sourceText) {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const attempts = [
+    { model: OPENAI_MODEL, delay: 0 },
+    { model: OPENAI_MODEL, delay: 3000 },
+    { model: OPENAI_FALLBACK_MODEL, delay: 0 },
+    { model: OPENAI_FALLBACK_MODEL, delay: 8000 },
+  ];
+  let lastErr;
+  for (const a of attempts) {
+    if (a.delay) await sleep(a.delay);
+    try {
+      return await callOpenAI(prompt, sourceText, a.model);
+    } catch (e) {
+      lastErr = e;
+      if (!isRateLimitError(e)) throw e;
+    }
+  }
+  throw lastErr;
+}
+
+// ---------- quiz cache (7 days, shared across devices) ----------
+const memoryCache = new Map();
+
+function cacheKey(text, lang, count, difficulty) {
+  const crypto = require('crypto');
+  return crypto.createHash('sha256').update(lang + '|' + count + '|' + difficulty + '|' + text).digest('hex');
+}
+
+async function cacheGet(key) {
+  try {
+    if (DATABASE_URL) {
+      await ensureSchema();
+      const r = await db().query(
+        "SELECT payload FROM quiz_cache WHERE key = $1 AND created_at > now() - interval '" + CACHE_TTL_DAYS + " days'",
+        [key]
+      );
+      if (r.rows.length) return r.rows[0].payload;
+      return null;
+    }
+    const hit = memoryCache.get(key);
+    if (hit && Date.now() - hit.at < CACHE_TTL_DAYS * 86400000) return hit.payload;
+    return null;
+  } catch (e) {
+    return null;
+  }
+}
+
+async function cacheSet(key, payload) {
+  try {
+    if (DATABASE_URL) {
+      await ensureSchema();
+      await db().query(
+        'INSERT INTO quiz_cache (key, payload) VALUES ($1, $2::jsonb) ON CONFLICT (key) DO UPDATE SET payload = $2::jsonb, created_at = now()',
+        [key, JSON.stringify(payload)]
+      );
+      return;
+    }
+    memoryCache.set(key, { payload: payload, at: Date.now() });
+  } catch (e) {
+    // cache is best effort
+  }
+}
+
 async function callGemini(parts) {
   const url = 'https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(MODEL) + ':generateContent';
   const payload = {
@@ -198,10 +266,10 @@ async function callGemini(parts) {
   }
 }
 
-async function callOpenAI(prompt, sourceText) {
+async function callOpenAI(prompt, sourceText, modelOverride) {
   const url = OPENAI_BASE_URL.replace(/\/$/, '') + '/chat/completions';
   const payload = {
-    model: OPENAI_MODEL,
+    model: modelOverride || OPENAI_MODEL,
     temperature: 0.7,
     response_format: { type: 'json_object' },
     messages: [
@@ -258,6 +326,11 @@ function db() {
 
 async function ensureSchema() {
   if (schemaReady) return;
+  await db().query(`CREATE TABLE IF NOT EXISTS quiz_cache (
+    key text PRIMARY KEY,
+    payload jsonb NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now()
+  )`);
   await db().query(`CREATE TABLE IF NOT EXISTS users (
     id bigserial PRIMARY KEY,
     email text UNIQUE NOT NULL,
@@ -512,6 +585,11 @@ const server = http.createServer(async (req, res) => {
       const lang = body.lang === 'en' ? 'en' : body.lang === 'ar' ? 'ar' : 'auto';
       const difficulty = ['easy', 'medium', 'hard'].indexOf(body.difficulty) >= 0 ? body.difficulty : 'medium';
       const started = Date.now();
+      const ck = cacheKey(combined, lang, count, difficulty);
+      const cachedHit = await cacheGet(ck);
+      if (cachedHit) {
+        return json(res, 200, Object.assign({}, cachedHit, { cached: true, ms: Date.now() - started }));
+      }
       try {
         let prompt = buildPrompt({ count: count, lang: lang, difficulty: difficulty, hasFile: false });
         if (hasSheet) {
@@ -521,7 +599,7 @@ const server = http.createServer(async (req, res) => {
           prompt += '\n\nThere are ' + sources.length + ' documents. Cover all of them, but do not repeat the same question twice.';
         }
         const result = await withRetry(() => PROVIDER === 'openai'
-          ? callOpenAI(prompt, combined)
+          ? generateOpenAI(prompt, combined)
           : callGemini([{ text: prompt }, { text: '--- SOURCE START ---\n' + combined.slice(0, 300000) + '\n--- SOURCE END ---' }]));
         const questions = result.questions.slice(0, count).map((item, i) => ({
           id: i + 1,
@@ -530,7 +608,7 @@ const server = http.createServer(async (req, res) => {
           answer: Number(item.answer),
           explain: String(item.explain || '').trim(),
         }));
-        return json(res, 200, {
+        const payload = {
           ok: true,
           title: result.title || body.title || 'Quiz',
           count: questions.length,
@@ -542,7 +620,9 @@ const server = http.createServer(async (req, res) => {
           skipped: skipped,
           text: combined.slice(0, 200000),
           questions: questions,
-        });
+        };
+        await cacheSet(ck, payload);
+        return json(res, 200, payload);
       } catch (e) {
         const busy = isRateLimitError(e);
         return json(res, busy ? 503 : 502, { ok: false, error: busy ? 'busy' : (e.message || 'generation_failed'), detail: e.detail || undefined });
@@ -587,9 +667,14 @@ const server = http.createServer(async (req, res) => {
       if (!hasFile) parts.push({ text: '--- SOURCE START ---\n' + text.slice(0, 300000) + '\n--- SOURCE END ---' });
 
       const started = Date.now();
+      const ck = cacheKey((hasFile ? 'FILE:' + String(body.file.base64).slice(0, 4000) : text), lang, count, difficulty);
+      const cachedHit = await cacheGet(ck);
+      if (cachedHit) {
+        return json(res, 200, Object.assign({}, cachedHit, { cached: true, ms: Date.now() - started }));
+      }
       try {
         const result = await withRetry(() => PROVIDER === 'openai'
-          ? callOpenAI(buildPrompt({ count: count, lang: lang, difficulty: difficulty, hasFile: false }), hasFile ? '' : text)
+          ? generateOpenAI(buildPrompt({ count: count, lang: lang, difficulty: difficulty, hasFile: false }), hasFile ? '' : text)
           : callGemini(parts));
         const questions = result.questions.slice(0, count).map((q, i) => ({
           id: i + 1,
@@ -598,7 +683,7 @@ const server = http.createServer(async (req, res) => {
           answer: Number(q.answer),
           explain: String(q.explain || '').trim(),
         }));
-        return json(res, 200, {
+        const payload = {
           ok: true,
           title: result.title || body.title || 'Quiz',
           count: questions.length,
@@ -606,7 +691,9 @@ const server = http.createServer(async (req, res) => {
           provider: PROVIDER,
           ms: Date.now() - started,
           questions: questions,
-        });
+        };
+        await cacheSet(ck, payload);
+        return json(res, 200, payload);
       } catch (e) {
         const busy = isRateLimitError(e);
         return json(res, busy ? 503 : 502, {
