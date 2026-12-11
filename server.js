@@ -421,39 +421,84 @@ const server = http.createServer(async (req, res) => {
       } catch (e) {
         return json(res, 400, { ok: false, error: 'invalid_json' });
       }
-      const mime = String((body.file && body.file.mime) || '').toLowerCase();
-      if (!body.file || !body.file.base64) return json(res, 400, { ok: false, error: 'need_file' });
-      if (mime && mime !== 'application/pdf') return json(res, 415, { ok: false, error: 'unsupported_file_type', mime });
-      let text;
-      try {
-        text = await extractPdfText(body.file.base64);
-      } catch (e) {
-        const code = e && e.message ? e.message : 'pdf_failed';
-        const status = code === 'file_too_large' ? 413 : 400;
-        return json(res, status, { ok: false, error: code });
+      let incoming = Array.isArray(body.files) ? body.files : body.file ? [body.file] : [];
+      incoming = incoming.filter((f) => f && f.base64);
+      if (!incoming.length) return json(res, 400, { ok: false, error: 'need_file' });
+      if (incoming.length > 6) return json(res, 400, { ok: false, error: 'too_many_files', max: 6 });
+
+      const sources = [];
+      const skipped = [];
+      for (const f of incoming) {
+        const mime = String(f.mime || 'application/pdf').toLowerCase();
+        const label = String(f.name || 'file').slice(0, 80);
+        if (mime && mime !== 'application/pdf') {
+          skipped.push({ name: label, error: 'unsupported_file_type', mime: mime });
+          continue;
+        }
+        try {
+          const t = await extractPdfText(f.base64);
+          const qq = textQuality(t);
+          if (qq.chars < 50) {
+            skipped.push({ name: label, error: 'no_text_layer', chars: qq.chars });
+            continue;
+          }
+          sources.push({
+            kind: f.kind === 'sheet' ? 'sheet' : 'lecture',
+            name: label,
+            text: t,
+            chars: qq.chars,
+            puaRatio: qq.puaRatio,
+            lettersRatio: qq.ratio,
+          });
+        } catch (e) {
+          skipped.push({ name: label, error: (e && e.message) || 'pdf_failed' });
+        }
       }
-      const q = textQuality(text);
-      if (q.chars < 200) {
-        return json(res, 422, { ok: false, error: 'no_text_layer', chars: q.chars });
+
+      if (!sources.length) {
+        const first = skipped[0] || {};
+        return json(res, 422, {
+          ok: false,
+          error: first.error === 'file_too_large' ? 'file_too_large' : 'no_text_layer',
+          chars: 0,
+          skipped: skipped,
+        });
       }
-      if (q.puaRatio > 0.02 || q.ratio < 0.35) {
+
+      const totalChars = sources.reduce((n, s) => n + s.chars, 0);
+      const badText = sources.find((s) => s.puaRatio > 0.02 || s.lettersRatio < 0.35);
+      if (badText) {
         return json(res, 422, {
           ok: false,
           error: 'text_layer_unreadable',
-          chars: q.chars,
-          letters_ratio: Number(q.ratio.toFixed(3)),
-          hint: 'the PDF has no usable text mapping; send page photos instead',
+          chars: totalChars,
+          file: badText.name,
+          letters_ratio: Number(badText.lettersRatio.toFixed(3)),
+          hint: 'this PDF has no usable text mapping; send page photos instead',
+          skipped: skipped,
         });
       }
+
+      const hasSheet = sources.some((s) => s.kind === 'sheet');
+      const combined = sources
+        .map((s) => '=== ' + s.kind.toUpperCase() + (s.name ? ': ' + s.name : '') + ' ===\n' + s.text)
+        .join('\n\n');
+
       const count = Math.min(Math.max(parseInt(body.count, 10) || 10, 1), 30);
       const lang = body.lang === 'en' ? 'en' : body.lang === 'ar' ? 'ar' : 'auto';
       const difficulty = ['easy', 'medium', 'hard'].indexOf(body.difficulty) >= 0 ? body.difficulty : 'medium';
       const started = Date.now();
       try {
-        const prompt = buildPrompt({ count, lang, difficulty, hasFile: false });
+        let prompt = buildPrompt({ count: count, lang: lang, difficulty: difficulty, hasFile: false });
+        if (hasSheet) {
+          prompt += '\n\nThe source contains a problem SHEET (and maybe a lecture). Base at least two thirds of the questions on the sheet: its problems, the ideas each problem tests, and the steps needed to solve them. Use the lecture only as background for those questions.';
+        }
+        if (sources.length > 1) {
+          prompt += '\n\nThere are ' + sources.length + ' documents. Cover all of them, but do not repeat the same question twice.';
+        }
         const result = PROVIDER === 'openai'
-          ? await callOpenAI(prompt, text)
-          : await callGemini([{ text: prompt }, { text: '--- SOURCE START ---\n' + text.slice(0, 300000) + '\n--- SOURCE END ---' }]);
+          ? await callOpenAI(prompt, combined)
+          : await callGemini([{ text: prompt }, { text: '--- SOURCE START ---\n' + combined.slice(0, 300000) + '\n--- SOURCE END ---' }]);
         const questions = result.questions.slice(0, count).map((item, i) => ({
           id: i + 1,
           q: String(item.q || '').trim(),
@@ -468,9 +513,11 @@ const server = http.createServer(async (req, res) => {
           model: PROVIDER === 'openai' ? OPENAI_MODEL : MODEL,
           provider: PROVIDER,
           ms: Date.now() - started,
-          chars: q.chars,
-          text: text.slice(0, 200000),
-          questions,
+          chars: totalChars,
+          files: sources.map((s) => ({ kind: s.kind, name: s.name, chars: s.chars })),
+          skipped: skipped,
+          text: combined.slice(0, 200000),
+          questions: questions,
         });
       } catch (e) {
         return json(res, 502, { ok: false, error: e.message || 'generation_failed', detail: e.detail || undefined });
