@@ -664,8 +664,8 @@ const DAY_END_MIN = 22 * 60;
 const FREE_START_MIN = 16 * 60;
 const EARLIEST_START_MIN = 9 * 60;
 const PLAN_HORIZON_DAYS = 7;
-const DEFAULT_FREE_DAYS = ['fri', 'sat', 'sun'];
-// Mohamed's standing study rules (memory: study-explanations.md, weekly-class-schedule.md, semester-coursework.md)
+const DEFAULT_FREE_DAYS = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
+// Generic study rules for the planner prompt (kept free of personal data).
 const STUDY_RULES = [
   'المذاكرة بترتيب: محاضرة واحدة كل مرة، تخلصها وتعدى للى بعدها.',
   'الفهم الأول: كل نقطة تتشرح بالتفصيل وببساطة، ومفيش فجوة صغيرة تتساب.',
@@ -674,9 +674,7 @@ const STUDY_RULES = [
   'وحدات نفس المادة ورا بعض (Lecture 1, 2, 3, 4) من غير ما مادة تانية تقطعهم.',
   'الأقرب ميعاد الأول (تسليم/كويز/امتحان).',
   'بلوكات مذاكرة 45-60 دقيقة بفاصل بينهم.',
-  'الجمعة والسبت والأحد فاضية (وقت مذاكرة البيت).',
-  'الاثنين للخميس مذاكرة بعد المحاضرات بس: مفيش بلوك وقت محاضرة.',
-  'المواد: Statics, Math, Physics, Engineering Chemistry, Engineering Drawing. الثلاثاء أطول يوم (محاضرات ~9:00-16:00)، وفى ستاتيكا الكويز فى المحاضرة.',
+  'الوقت الفاضى هو وقت مذاكرة البيت، ومفيش بلوك مذاكرة وقت محاضرة.',
 ];
 
 function cairoToday(now) {
@@ -945,7 +943,7 @@ async function planNotesAI(built) {
   const lang = built.lang;
   const rules = STUDY_RULES.map((r) => '- ' + r).join('\n');
   const sys = (lang === 'ar'
-    ? 'انت مساعد مذاكرة لمحمد (سنة أولى هندسة). بتكتب ملاحظات قصيرة جدا (سطرين بالكتير) بالعربى المصرى عن الجدول اللى اتبنى، وماشى على قواعده دى بالحرف:\n'
+    ? 'انت مساعد مذاكرة لطالب هندسة. بتكتب ملاحظات قصيرة جدا (سطرين بالكتير) بالعربى المصرى عن الجدول اللى اتبنى، وماشى على القواعد دى بالحرف:\n'
     : 'You are a study assistant for an engineering student. Write two short sentences of advice about the plan, following these rules exactly:\n') + rules + '\n' + (lang === 'ar' ? 'رد بـJSON فيه مفتاح notes بس.' : 'Reply with JSON containing only the key notes.');
   const summary = {
     days: built.plan.map((d) => ({ day: d.day, date: d.date, blocks: d.blocks.map((b) => ({ start: b.start, minutes: b.minutes, task: b.task })) })),
