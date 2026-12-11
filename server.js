@@ -736,9 +736,12 @@ function buildPlan(input, today) {
   const lang = /[\u0600-\u06FF]/.test(JSON.stringify(input)) ? 'ar' : 'en';
   const rawTasks = Array.isArray(input.tasks) ? input.tasks.slice(0, 50) : [];
   const tasks = [];
+  let skippedDone = 0;
   for (const t of rawTasks) {
     const title = String((t && (t.title || t.task || t.name)) || '').trim().slice(0, 120);
     if (!title) continue;
+    const isDone = Boolean(t && (t.done === true || t.completed === true || t.status === 'done'));
+    if (isDone) { skippedDone += 1; continue; }
     const subject = String((t && t.subject) || '').trim().slice(0, 60);
     const dueRaw = t && t.due != null ? String(t.due).trim().slice(0, 40) : '';
     const dueDate = parseDue(dueRaw, today);
@@ -757,7 +760,9 @@ function buildPlan(input, today) {
       blocks: 0,
     });
   }
-  if (!tasks.length) return { ok: false, error: 'need_tasks' };
+  if (!tasks.length) {
+    return { ok: false, error: skippedDone ? 'all_tasks_done' : 'need_tasks', skipped_done: skippedDone };
+  }
 
   const freeList = (Array.isArray(input.free_days) ? input.free_days : [])
     .map((d) => String(d || '').trim().slice(0, 3).toLowerCase())
@@ -909,6 +914,7 @@ function buildPlan(input, today) {
       days: plan.length,
       blocks: totalBlocks,
       study_minutes: totalBlocks * BLOCK_MIN,
+      skipped_done: skippedDone,
       units_total: totalUnits,
       units_scheduled: tasks.reduce((n, t) => n + t.done, 0),
       unscheduled: leftOut.map((t) => t.title),
@@ -971,7 +977,7 @@ async function handlePlan(req, res) {
   } catch (e) {
     return json(res, 400, { ok: false, error: 'bad_plan_request', detail: String(e.message || e).slice(0, 200) });
   }
-  if (!built.ok) return json(res, 400, { ok: false, error: built.error });
+  if (!built.ok) return json(res, 400, { ok: false, error: built.error, skipped_done: built.skipped_done || 0 });
   let notes = built.notes;
   let source = 'rules';
   if (body.ai !== false) {
