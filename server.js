@@ -130,6 +130,30 @@ const RESPONSE_SCHEMA = {
   required: ['title', 'questions'],
 };
 
+
+// Retry only on provider rate limits (429): two extra attempts, 3s and 8s apart.
+async function withRetry(fn) {
+  const delays = [3000, 8000];
+  let lastErr;
+  for (let attempt = 0; attempt <= delays.length; attempt++) {
+    try {
+      return await fn();
+    } catch (e) {
+      lastErr = e;
+      const msg = String((e && e.message) || '');
+      const isRateLimited = msg === 'provider_429' || msg === 'gemini_429';
+      if (!isRateLimited || attempt === delays.length) break;
+      await new Promise((r) => setTimeout(r, delays[attempt]));
+    }
+  }
+  throw lastErr;
+}
+
+function isRateLimitError(e) {
+  const msg = String((e && e.message) || '');
+  return msg === 'provider_429' || msg === 'gemini_429';
+}
+
 async function callGemini(parts) {
   const url = 'https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(MODEL) + ':generateContent';
   const payload = {
@@ -496,9 +520,9 @@ const server = http.createServer(async (req, res) => {
         if (sources.length > 1) {
           prompt += '\n\nThere are ' + sources.length + ' documents. Cover all of them, but do not repeat the same question twice.';
         }
-        const result = PROVIDER === 'openai'
-          ? await callOpenAI(prompt, combined)
-          : await callGemini([{ text: prompt }, { text: '--- SOURCE START ---\n' + combined.slice(0, 300000) + '\n--- SOURCE END ---' }]);
+        const result = await withRetry(() => PROVIDER === 'openai'
+          ? callOpenAI(prompt, combined)
+          : callGemini([{ text: prompt }, { text: '--- SOURCE START ---\n' + combined.slice(0, 300000) + '\n--- SOURCE END ---' }]));
         const questions = result.questions.slice(0, count).map((item, i) => ({
           id: i + 1,
           q: String(item.q || '').trim(),
@@ -520,7 +544,8 @@ const server = http.createServer(async (req, res) => {
           questions: questions,
         });
       } catch (e) {
-        return json(res, 502, { ok: false, error: e.message || 'generation_failed', detail: e.detail || undefined });
+        const busy = isRateLimitError(e);
+        return json(res, busy ? 503 : 502, { ok: false, error: busy ? 'busy' : (e.message || 'generation_failed'), detail: e.detail || undefined });
       }
     }
 
@@ -563,9 +588,9 @@ const server = http.createServer(async (req, res) => {
 
       const started = Date.now();
       try {
-        const result = PROVIDER === 'openai'
-          ? await callOpenAI(buildPrompt({ count: count, lang: lang, difficulty: difficulty, hasFile: false }), hasFile ? '' : text)
-          : await callGemini(parts);
+        const result = await withRetry(() => PROVIDER === 'openai'
+          ? callOpenAI(buildPrompt({ count: count, lang: lang, difficulty: difficulty, hasFile: false }), hasFile ? '' : text)
+          : callGemini(parts));
         const questions = result.questions.slice(0, count).map((q, i) => ({
           id: i + 1,
           q: String(q.q || '').trim(),
@@ -583,9 +608,10 @@ const server = http.createServer(async (req, res) => {
           questions: questions,
         });
       } catch (e) {
-        return json(res, 502, {
+        const busy = isRateLimitError(e);
+        return json(res, busy ? 503 : 502, {
           ok: false,
-          error: e.message || 'gemini_failed',
+          error: busy ? 'busy' : (e.message || 'gemini_failed'),
           detail: e.detail || undefined,
         });
       }
