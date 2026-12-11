@@ -1,36 +1,27 @@
 # quiz-api
 
-Free server for the study app: takes a lecture or problem sheet (text, PDF or a photo)
-and returns ready-made multiple-choice quiz questions. Runs on the Google Gemini API
-free tier, so it costs nothing.
+Free server for the study app: takes a lecture or problem sheet and returns ready-made
+multiple-choice quiz questions. Running in production at
+https://quiz-api-hn9x.onrender.com on Render's free plan, using Groq's free tier
+(model `openai/gpt-oss-120b`). No paid anything.
 
 ## Endpoints
 
 `GET /health`
 
 ```json
-{ "ok": true, "service": "quiz-api", "model": "gemini-3.5-flash-lite", "key_configured": true }
+{ "ok": true, "provider": "openai", "model": "openai/gpt-oss-120b", "key_configured": true }
 ```
 
-`POST /api/quiz` with `content-type: application/json` (and `x-api-key` when the server
-has `APP_KEY` set).
-
-Text lecture:
+`POST /api/quiz` with `content-type: application/json` (and `x-api-key` when `APP_KEY` is set).
 
 ```json
 { "text": "full lecture text ...", "count": 10, "lang": "ar", "difficulty": "medium" }
 ```
 
-File (PDF or photo of a sheet), base64:
-
-```json
-{ "file": { "mime": "application/pdf", "base64": "JVBERi0xLjQ..." }, "count": 10, "lang": "ar" }
-```
-
 | field | required | notes |
 | --- | --- | --- |
-| `text` | one of text/file | at least 40 characters |
-| `file` | one of text/file | `{mime, base64}`; pdf, txt, png, jpeg, webp, heic |
+| `text` | yes (current provider) | lecture or sheet text, at least 40 characters |
 | `count` | no | 1-30, default 10 |
 | `lang` | no | `ar` (default) or `en` |
 | `difficulty` | no | `easy`, `medium` (default), `hard` |
@@ -40,12 +31,13 @@ Response:
 ```json
 {
   "ok": true,
-  "title": "Statics - Moments and Equilibrium",
-  "count": 10,
-  "model": "gemini-3.5-flash-lite",
-  "ms": 9123,
+  "title": "اختبار في الميكانيكا الهندسية - السكون",
+  "count": 6,
+  "model": "openai/gpt-oss-120b",
+  "provider": "openai",
+  "ms": 3859,
   "questions": [
-    { "id": 1, "q": "Which of the following ...", "options": ["...", "...", "...", "..."], "answer": 2, "explain": "Because ..." }
+    { "id": 1, "q": "...", "options": ["...", "...", "...", "..."], "answer": 0, "explain": "..." }
   ]
 }
 ```
@@ -53,10 +45,18 @@ Response:
 `answer` is the zero-based index of the correct option. Errors return
 `{ "ok": false, "error": "code", "detail": "..." }`.
 
-## Run
+## Providers
 
-```bash
-GEMINI_API_KEY=xxx npm start
-```
+Two providers are supported; the server picks one from env vars.
 
-Environment: `GEMINI_API_KEY` (required), `GEMINI_MODEL`, `APP_KEY` (optional shared secret).
+- Groq / any OpenAI-compatible endpoint: `AI_PROVIDER=openai`, `OPENAI_API_KEY`,
+  `OPENAI_BASE_URL` (default `https://api.groq.com/openai/v1`), `OPENAI_MODEL`
+  (default `llama-3.3-70b-versatile`). Text only: send the extracted lecture text.
+- Gemini: `GEMINI_API_KEY` and optional `GEMINI_MODEL`. This one also accepts a PDF or
+  photo of a sheet as `{"file": {"mime": ..., "base64": ...}}`, but Google's free tier
+  rejected our project, so it is unused.
+
+## Deploy notes
+
+Render free web services sleep after ~15 minutes idle; `.github/workflows/keep-warm.yml`
+pings `/health` every 10 minutes to keep it awake.
