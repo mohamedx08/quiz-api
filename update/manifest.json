@@ -1,6 +1,6 @@
 {
-  "versionCode": 13,
-  "versionName": "2.2",
+  "versionCode": 14,
+  "versionName": "2.3",
   "apkUrl": "https://github.com/mohamedx08/quiz-api/releases/latest/download/StudyTime.apk",
-  "notes": "Update"
+  "notes": "Three quizzes per lecture|Long-press exit fixed|Calmer type and spacing"
 }
