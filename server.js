@@ -57,7 +57,7 @@ function json(res, code, obj) {
     'content-length': Buffer.byteLength(body),
     'access-control-allow-origin': '*',
     'access-control-allow-headers': 'content-type, x-api-key, authorization',
-    'access-control-allow-methods': 'GET, POST, OPTIONS',
+    'access-control-allow-methods': 'GET, POST, PUT, DELETE, OPTIONS',
   });
   res.end(body);
 }
@@ -166,6 +166,125 @@ function isRetryableError(e) {
 }
 
 
+// One JSON answer from Gemini, same shape as callOpenAIJson.
+async function callGeminiJson(system, userPrompt, opts) {
+  const options = opts || {};
+  const timeoutMs = options.timeoutMs || 15000;
+  const temperature = options.temperature == null ? 0.2 : options.temperature;
+  const url = 'https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(MODEL) + ':generateContent';
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), timeoutMs);
+  try {
+    const r = await fetch(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-goog-api-key': GEMINI_API_KEY },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: system }] },
+        contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
+        generationConfig: {
+          temperature: temperature,
+          responseMimeType: 'application/json',
+          maxOutputTokens: 2048,
+        },
+      }),
+      signal: ac.signal,
+    });
+    const text = await r.text();
+    if (!r.ok) {
+      const err = new Error('gemini_' + r.status);
+      err.detail = text.slice(0, 400);
+      throw err;
+    }
+    const data = JSON.parse(text);
+    const cand = (data.candidates || [])[0];
+    const out = cand && cand.content && cand.content.parts ? cand.content.parts.map((x) => x.text || '').join('') : '';
+    if (!out) throw new Error('empty_response');
+    return JSON.parse(String(out).replace(/```json|```/g, '').trim());
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Gemini first, Groq when Gemini is missing, rate limited or broken. Returns { data, via }.
+async function callAIJson(system, userPrompt, opts) {
+  if (GEMINI_API_KEY) {
+    try {
+      const data = await callGeminiJson(system, userPrompt, opts);
+      return { data: data, via: 'gemini' };
+    } catch (e) {
+      if (!OPENAI_API_KEY) throw e;
+    }
+  }
+  const data = await callOpenAIJson(system, userPrompt, opts);
+  return { data: data, via: 'groq' };
+}
+
+// One JSON answer from the model with a hard timeout, the same retry ladder and fallback model.
+async function callOpenAIJson(system, userPrompt, opts) {
+  const options = opts || {};
+  const timeoutMs = options.timeoutMs || 15000;
+  const temperature = options.temperature == null ? 0.2 : options.temperature;
+  const attempts = [
+    { model: OPENAI_MODEL, delay: 0 },
+    { model: OPENAI_MODEL, delay: 3000 },
+    { model: OPENAI_FALLBACK_MODEL, delay: 0 },
+  ];
+  let lastErr;
+  for (const a of attempts) {
+    if (a.delay) await new Promise((r) => setTimeout(r, a.delay));
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), timeoutMs);
+    try {
+      const r = await fetch(OPENAI_BASE_URL.replace(/\/$/, '') + '/chat/completions', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer ' + OPENAI_API_KEY },
+        body: JSON.stringify({
+          model: a.model,
+          temperature: temperature,
+          response_format: { type: 'json_object' },
+          messages: [
+            { role: 'system', content: system },
+            { role: 'user', content: userPrompt },
+          ],
+        }),
+        signal: ac.signal,
+      });
+      const text = await r.text();
+      if (!r.ok) {
+        const err = new Error('provider_' + r.status);
+        err.detail = text.slice(0, 400);
+        throw err;
+      }
+      const data = JSON.parse(text);
+      const out = data && data.choices && data.choices[0] && data.choices[0].message ? data.choices[0].message.content : '';
+      if (!out) throw new Error('empty_response');
+      return JSON.parse(String(out).replace(/```json|```/g, '').trim());
+    } catch (e) {
+      lastErr = e;
+      if (!isRetryableError(e)) throw e;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  throw lastErr;
+}
+
+// Simple per-user throttle for the AI routes: one call per user per window.
+const aiHits = new Map();
+function aiThrottle(userId, key, windowMs, max) {
+  const k = key + ':' + userId;
+  const now = Date.now();
+  if (aiHits.size > 5000) aiHits.clear();
+  const hits = (aiHits.get(k) || []).filter((t) => now - t < windowMs);
+  if (hits.length >= max) {
+    aiHits.set(k, hits);
+    return Math.max(1, Math.ceil((windowMs - (now - hits[0])) / 1000));
+  }
+  hits.push(now);
+  aiHits.set(k, hits);
+  return 0;
+}
+
 // Try the primary model, then the fallback model when the primary is rate limited.
 async function generateOpenAI(prompt, sourceText) {
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -186,6 +305,20 @@ async function generateOpenAI(prompt, sourceText) {
     }
   }
   throw lastErr;
+}
+
+// Quiz generation: Gemini first, Groq when Gemini is missing or fails. Returns { data, via }.
+async function generateQuiz(prompt, sourceText, parts) {
+  if (GEMINI_API_KEY) {
+    try {
+      const data = await withRetry(() => callGemini(parts));
+      return { data: data, via: 'gemini' };
+    } catch (e) {
+      if (!OPENAI_API_KEY) throw e;
+    }
+  }
+  const data = await generateOpenAI(prompt, sourceText);
+  return { data: data, via: 'groq' };
 }
 
 // ---------- quiz cache (7 days, shared across devices) ----------
@@ -363,6 +496,20 @@ async function ensureSchema() {
     created_at timestamptz NOT NULL DEFAULT now()
   )`);
   await db().query(`CREATE INDEX IF NOT EXISTS messages_pair_idx ON messages (from_id, to_id, id)`);
+  // his timetable lives on the server too, so the same week shows on any phone
+  await db().query(`CREATE TABLE IF NOT EXISTS classes (
+    id bigserial PRIMARY KEY,
+    user_id bigint NOT NULL,
+    uid text NOT NULL,
+    day text NOT NULL,
+    time text NOT NULL DEFAULT '',
+    subject text NOT NULL,
+    room text NOT NULL DEFAULT '',
+    deleted boolean NOT NULL DEFAULT false,
+    updated_at timestamptz NOT NULL DEFAULT now()
+  )`);
+  await db().query(`CREATE UNIQUE INDEX IF NOT EXISTS classes_user_uid_idx ON classes (user_id, uid)`);
+  await db().query(`CREATE INDEX IF NOT EXISTS classes_user_updated_idx ON classes (user_id, updated_at)`);
   schemaReady = true;
 }
 
@@ -593,6 +740,240 @@ async function handleFriends(req, res) {
     [me.id, other.id]
   );
   return json(res, 200, { ok: true, friend: other.username });
+}
+
+/**
+ * His classes, on the server, page by page.
+ *   GET  /api/classes?since=<iso>&limit=100&offset=0   -> the rows changed after `since`
+ *   POST /api/classes {classes:[{uid,day,time,subject,room,deleted,updated_at}]}  -> upsert a batch
+ * Every row carries `uid` from the phone, so an edit made offline wins when it comes back.
+ */
+async function handleClasses(req, res, url) {
+  const me = await requireUser(req, res);
+  if (!me) return;
+
+  if (req.method === 'GET') {
+    const since = String(url.searchParams.get('since') || '').trim();
+    if (since) {
+      const looksIso = /^\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?)?$/.test(since);
+      if (!looksIso || isNaN(Date.parse(since))) {
+        return json(res, 400, { ok: false, error: 'bad_since', hint: 'ISO date or timestamp' });
+      }
+    }
+    const limit = Math.min(Math.max(Number(url.searchParams.get('limit') || 100) || 100, 1), 200);
+    const offset = Math.max(Number(url.searchParams.get('offset') || 0) || 0, 0);
+    const params = [me.id];
+    let where = 'user_id = $1';
+    if (since) {
+      params.push(since);
+      where += ` AND updated_at > $${params.length}`;
+    }
+    params.push(limit + 1, offset);
+    const rows = await db().query(
+      `SELECT uid, day, time, subject, room, deleted, updated_at
+       FROM classes WHERE ${where}
+       ORDER BY updated_at ASC
+       LIMIT $${params.length - 1} OFFSET $${params.length}`,
+      params
+    );
+    const hasMore = rows.rows.length > limit;
+    return json(res, 200, {
+      ok: true,
+      classes: rows.rows.slice(0, limit).map((r) => ({
+        uid: r.uid,
+        day: r.day,
+        time: r.time,
+        subject: r.subject,
+        room: r.room,
+        deleted: r.deleted,
+        updated_at: r.updated_at,
+      })),
+      has_more: hasMore,
+      next_offset: hasMore ? offset + limit : null,
+    });
+  }
+
+  if (req.method === 'DELETE') {
+    const body = await readJson(req, res);
+    if (!body) return;
+    const uid = String(body.uid || '').trim();
+    if (!uid) return json(res, 400, { ok: false, error: 'need_uid' });
+    await db().query(
+      'UPDATE classes SET deleted = true, updated_at = now() WHERE user_id = $1 AND uid = $2',
+      [me.id, uid]
+    );
+    return json(res, 200, { ok: true });
+  }
+
+  const body = await readJson(req, res);
+  if (!body) return;
+  const list = Array.isArray(body.classes) ? body.classes : null;
+  if (!list) return json(res, 400, { ok: false, error: 'need_classes' });
+  if (list.length > 200) return json(res, 400, { ok: false, error: 'batch_too_large', max: 200 });
+  const rows = [];
+  for (const c of list) {
+    const uid = String((c && c.uid) || '').trim();
+    const subject = String((c && c.subject) || '').trim();
+    if (!uid || !subject) continue;
+    rows.push({
+      uid: uid,
+      day: String(c.day || 'Mon'),
+      time: String(c.time || ''),
+      subject: subject,
+      room: String(c.room || ''),
+      deleted: c.deleted === true,
+      updated_at: c.updated_at || null,
+    });
+  }
+  const ignored = list.length - rows.length;
+  if (!rows.length) return json(res, 200, { ok: true, saved: 0, skipped: 0, ignored: ignored });
+  const params = [me.id];
+  const tuples = rows.map((r) => {
+    const b = params.length;
+    params.push(r.uid, r.day, r.time, r.subject, r.room, r.deleted, r.updated_at);
+    return '($1, $' + (b + 1) + ', $' + (b + 2) + ', $' + (b + 3) + ', $' + (b + 4) + ', $' + (b + 5) + ', $' + (b + 6) + ', COALESCE($' + (b + 7) + '::timestamptz, now()))';
+  });
+  const written = await db().query(
+    `INSERT INTO classes (user_id, uid, day, time, subject, room, deleted, updated_at)
+     VALUES ${tuples.join(', ')}
+     ON CONFLICT (user_id, uid) DO UPDATE SET
+       day = EXCLUDED.day, time = EXCLUDED.time, subject = EXCLUDED.subject,
+       room = EXCLUDED.room, deleted = EXCLUDED.deleted, updated_at = EXCLUDED.updated_at
+     WHERE EXCLUDED.updated_at >= classes.updated_at
+     RETURNING uid`,
+    params
+  );
+  const saved = written.rowCount || 0;
+  return json(res, 200, { ok: true, saved: saved, skipped: rows.length - saved, ignored: ignored });
+}
+
+/**
+ * The AI layer over the fixed planner. The fixed plan stays the truth: this only says what it
+ * would move and why, and the app shows each change for him to accept or drop.
+ * Groq only (OPENAI_* env vars). No key -> 503 no_ai, and the app keeps the plain plan.
+ */
+async function handlePlanSuggest(req, res) {
+  const me = await requireUser(req, res);
+  if (!me) return;
+  if (!OPENAI_API_KEY) return json(res, 503, { ok: false, error: 'no_ai' });
+  const wait = aiThrottle(me.id, 'plan_suggest', 60000, 1);
+  if (wait) return json(res, 429, { ok: false, error: 'slow_down', retry_after_seconds: wait });
+  const body = await readJson(req, res);
+  if (!body) return;
+  const plan = Array.isArray(body.plan) ? body.plan : [];
+  if (!plan.length) return json(res, 400, { ok: false, error: 'need_plan' });
+  const prefs = String(body.preferences || '').slice(0, 800);
+
+  const days = [];
+  const occupied = {};
+  for (const day of plan) {
+    const d = String((day && day.day) || '').trim();
+    if (!d) continue;
+    if (days.indexOf(d) < 0) days.push(d);
+    const blocks = Array.isArray(day.blocks) ? day.blocks : [];
+    for (const b of blocks) {
+      const start = String((b && b.start) || '').trim();
+      if (/^\d{2}:\d{2}$/.test(start)) occupied[d + '|' + start] = true;
+    }
+  }
+
+  const prompt = [
+    'You adjust a study plan. You never add or remove blocks, you only move or swap them.',
+    'Answer with JSON only: {"suggestions":[{"from":{"day":"Mon","start":"18:00"},"to":{"day":"Tue","start":"17:00"},"why":"short reason"}]}',
+    'At most 4 suggestions. If nothing should move, answer {"suggestions":[]}.',
+    'His own words about how he studies: ' + (prefs || 'none'),
+    'The plan: ' + JSON.stringify(plan).slice(0, 6000),
+  ].join('\n');
+
+  let parsed;
+  let via = 'gemini';
+  try {
+    const ai = await callAIJson(
+      'You only move blocks that already exist in the plan. Reply with JSON only.',
+      prompt,
+      { timeoutMs: 15000, temperature: 0.2 }
+    );
+    parsed = ai.data;
+    via = ai.via;
+  } catch (e) {
+    const msg = String((e && e.message) || '');
+    if (msg === 'empty_response' || msg === 'bad_shape') return json(res, 502, { ok: false, error: 'ai_unreadable' });
+    if (/^provider_4\d\d$/.test(msg)) return json(res, 502, { ok: false, error: 'ai_failed', status: Number(msg.slice(9)) });
+    return json(res, 502, { ok: false, error: 'ai_unreachable' });
+  }
+
+  const raw = Array.isArray(parsed && parsed.suggestions) ? parsed.suggestions : [];
+  const suggestions = [];
+  let dropped = 0;
+  for (const s of raw) {
+    if (suggestions.length >= 4) break;
+    const from = s && s.from ? s.from : {};
+    const to = s && s.to ? s.to : {};
+    const fromDay = String(from.day || '').trim();
+    const fromStart = String(from.start || '').trim();
+    const toDay = String(to.day || '').trim();
+    const toStart = String(to.start || '').trim();
+    const fromOk = Boolean(occupied[fromDay + '|' + fromStart]);
+    const toTimeOk = /^([01]\d|2[0-3]):[0-5]\d$/.test(toStart);
+    const toDayOk = days.indexOf(toDay) >= 0;
+    const targetFree = !occupied[toDay + '|' + toStart] || (toDay === fromDay && toStart === fromStart);
+    if (!fromOk || !toTimeOk || !toDayOk || !targetFree) { dropped++; continue; }
+    suggestions.push({
+      from: { day: fromDay, start: fromStart },
+      to: { day: toDay, start: toStart },
+      why: String((s && s.why) || '').slice(0, 200),
+    });
+  }
+  return json(res, 200, { ok: true, suggestions: suggestions, dropped: dropped, provider: via });
+}
+
+/**
+ * His week, read back to him. Numbers in, three or four short lines out.
+ * Groq only; no key -> 503 no_ai and the app just shows its own numbers.
+ */
+async function handleAnalysis(req, res) {
+  const me = await requireUser(req, res);
+  if (!me) return;
+  if (!OPENAI_API_KEY) return json(res, 503, { ok: false, error: 'no_ai' });
+  const wait = aiThrottle(me.id, 'analysis', 60000, 1);
+  if (wait) return json(res, 429, { ok: false, error: 'slow_down', retry_after_seconds: wait });
+  const body = await readJson(req, res);
+  if (!body) return;
+  const topics = Array.isArray(body.topics) ? body.topics.slice(0, 12) : [];
+  const hours = Number(body.hours_this_week || 0) || 0;
+  const last = Number(body.hours_last_week || 0) || 0;
+  const quizzes = Number(body.quizzes || 0) || 0;
+  const streak = Number(body.streak || 0) || 0;
+
+  const prompt = [
+    'You are a study coach. Answer with JSON only: {"lines":["...","...","..."]} — three or four short lines.',
+    'Line 1: the one thing to focus on this week. Line 2: why, from these numbers. Line 3: one concrete step.',
+    'Keep every line under 18 words. No greetings, no markdown.',
+    'His topics and levels: ' + JSON.stringify(topics),
+    'Hours this week: ' + hours + ', last week: ' + last + '. Quizzes taken: ' + quizzes + '. Streak: ' + streak + ' days.',
+  ].join('\n');
+
+  let parsed;
+  let via = 'gemini';
+  try {
+    const ai = await callAIJson(
+      'You give one focus, one reason and one step. Nothing else. Reply with JSON only.',
+      prompt,
+      { timeoutMs: 15000, temperature: 0.3 }
+    );
+    parsed = ai.data;
+    via = ai.via;
+  } catch (e) {
+    const msg = String((e && e.message) || '');
+    if (msg === 'empty_response') return json(res, 502, { ok: false, error: 'ai_unreadable' });
+    if (/^provider_4\d\d$/.test(msg)) return json(res, 502, { ok: false, error: 'ai_failed', status: Number(msg.slice(9)) });
+    return json(res, 502, { ok: false, error: 'ai_unreachable' });
+  }
+  const lines = Array.isArray(parsed && parsed.lines)
+    ? parsed.lines.slice(0, 4).map((x) => String(x == null ? '' : x).trim().slice(0, 160)).filter((x) => x.length > 0)
+    : [];
+  if (!lines.length) return json(res, 502, { ok: false, error: 'ai_empty' });
+  return json(res, 200, { ok: true, lines: lines, provider: via });
 }
 
 async function handleMessages(req, res, url) {
@@ -1016,8 +1397,8 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'OPTIONS') {
       res.writeHead(204, {
         'access-control-allow-origin': '*',
-        'access-control-allow-headers': 'content-type, x-api-key',
-        'access-control-allow-methods': 'GET, POST, OPTIONS',
+        'access-control-allow-headers': 'content-type, x-api-key, authorization',
+        'access-control-allow-methods': 'GET, POST, PUT, DELETE, OPTIONS',
       });
       return res.end();
     }
@@ -1027,11 +1408,13 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, {
         ok: true,
         service: 'quiz-api',
-        provider: PROVIDER,
-        model: PROVIDER === 'openai' ? OPENAI_MODEL : MODEL,
-        key_configured: PROVIDER === 'openai' ? Boolean(OPENAI_API_KEY) : Boolean(GEMINI_API_KEY),
+        provider: GEMINI_API_KEY ? 'gemini' : 'openai',
+        fallback_provider: OPENAI_API_KEY ? 'groq' : null,
+        model: GEMINI_API_KEY ? MODEL : OPENAI_MODEL,
+        fallback_model: OPENAI_API_KEY ? OPENAI_MODEL : null,
+        key_configured: Boolean(GEMINI_API_KEY) || Boolean(OPENAI_API_KEY),
         database_configured: Boolean(DATABASE_URL),
-        usage: 'POST /api/quiz {text} or {file:{mime,base64}} + optional count, lang, difficulty; accounts: /api/auth/signup {email,password,username}, /api/auth/login, /api/auth/username, /api/users/search?q=, /api/friends, /api/messages; planner: POST /api/plan {tasks, free_days, classes, hours_per_day}',
+        usage: 'POST /api/quiz {text} or {file:{mime,base64}} + optional count, lang, difficulty; accounts: /api/auth/signup {email,password,username}, /api/auth/login, /api/auth/username, /api/users/search?q=, /api/friends, /api/messages; planner: POST /api/plan {tasks, free_days, classes, hours_per_day}, POST /api/plan/suggest {plan, preferences}; classes: GET/POST/DELETE /api/classes; analysis: POST /api/analysis',
       });
     }
 
@@ -1063,11 +1446,24 @@ const server = http.createServer(async (req, res) => {
       return await handlePlan(req, res);
     }
 
+    if ((req.method === 'GET' || req.method === 'POST' || req.method === 'DELETE')
+        && url.pathname === '/api/classes') {
+      return await handleClasses(req, res, url);
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/plan/suggest') {
+      return await handlePlanSuggest(req, res);
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/analysis') {
+      return await handleAnalysis(req, res);
+    }
+
     if (req.method === 'POST' && url.pathname === '/api/quiz-pdf') {
       if (APP_KEY && req.headers['x-api-key'] !== APP_KEY) {
         return json(res, 401, { ok: false, error: 'unauthorized' });
       }
-      if (PROVIDER === 'openai' ? !OPENAI_API_KEY : !GEMINI_API_KEY) {
+      if (!GEMINI_API_KEY && !OPENAI_API_KEY) {
         return json(res, 503, { ok: false, error: 'server_missing_api_key', provider: PROVIDER });
       }
       let body;
@@ -1156,9 +1552,8 @@ const server = http.createServer(async (req, res) => {
         if (sources.length > 1) {
           prompt += '\n\nThere are ' + sources.length + ' documents. Cover all of them, but do not repeat the same question twice.';
         }
-        const result = await withRetry(() => PROVIDER === 'openai'
-          ? generateOpenAI(prompt, combined)
-          : callGemini([{ text: prompt }, { text: '--- SOURCE START ---\n' + combined.slice(0, 300000) + '\n--- SOURCE END ---' }]));
+        const gen = await generateQuiz(prompt, combined, [{ text: prompt }, { text: '--- SOURCE START ---\n' + combined.slice(0, 300000) + '\n--- SOURCE END ---' }]);
+        const result = gen.data;
         const questions = result.questions.slice(0, count).map((item, i) => ({
           id: i + 1,
           q: String(item.q || '').trim(),
@@ -1170,8 +1565,8 @@ const server = http.createServer(async (req, res) => {
           ok: true,
           title: result.title || body.title || 'Quiz',
           count: questions.length,
-          model: PROVIDER === 'openai' ? OPENAI_MODEL : MODEL,
-          provider: PROVIDER,
+          model: gen.via === 'gemini' ? MODEL : OPENAI_MODEL,
+          provider: gen.via,
           ms: Date.now() - started,
           chars: totalChars,
           files: sources.map((s) => ({ kind: s.kind, name: s.name, chars: s.chars })),
@@ -1191,7 +1586,7 @@ const server = http.createServer(async (req, res) => {
       if (APP_KEY && req.headers['x-api-key'] !== APP_KEY) {
         return json(res, 401, { ok: false, error: 'unauthorized' });
       }
-      if (PROVIDER === 'openai' ? !OPENAI_API_KEY : !GEMINI_API_KEY) {
+      if (!GEMINI_API_KEY && !OPENAI_API_KEY) {
         return json(res, 503, { ok: false, error: 'server_missing_api_key', provider: PROVIDER });
       }
       let body;
@@ -1231,9 +1626,8 @@ const server = http.createServer(async (req, res) => {
         return json(res, 200, Object.assign({}, cachedHit, { cached: true, ms: Date.now() - started }));
       }
       try {
-        const result = await withRetry(() => PROVIDER === 'openai'
-          ? generateOpenAI(buildPrompt({ count: count, lang: lang, difficulty: difficulty, hasFile: false }), hasFile ? '' : text)
-          : callGemini(parts));
+        const gen = await generateQuiz(buildPrompt({ count: count, lang: lang, difficulty: difficulty, hasFile: false }), hasFile ? '' : text, parts);
+        const result = gen.data;
         const questions = result.questions.slice(0, count).map((q, i) => ({
           id: i + 1,
           q: String(q.q || '').trim(),
@@ -1245,8 +1639,8 @@ const server = http.createServer(async (req, res) => {
           ok: true,
           title: result.title || body.title || 'Quiz',
           count: questions.length,
-          model: PROVIDER === 'openai' ? OPENAI_MODEL : MODEL,
-          provider: PROVIDER,
+          model: gen.via === 'gemini' ? MODEL : OPENAI_MODEL,
+          provider: gen.via,
           ms: Date.now() - started,
           questions: questions,
         };
