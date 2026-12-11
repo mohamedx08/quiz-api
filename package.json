@@ -1,6 +1,6 @@
 {
   "name": "quiz-api",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "private": true,
   "description": "Quiz generation, accounts and cross-device sync for the study app",
   "main": "server.js",
@@ -11,6 +11,7 @@
     "node": ">=20"
   },
   "dependencies": {
-    "pg": "^8.13.1"
+    "pg": "^8.13.1",
+    "pdfjs-dist": "^6.5.438"
   }
 }
