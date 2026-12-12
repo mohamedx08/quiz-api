@@ -505,6 +505,101 @@ const VISION_PROMPT = 'You are looking at a photo of a student\'s handwritten wo
 const VISION_MIMES = ['image/jpeg', 'image/png', 'image/webp', 'image/heic', 'image/heif'];
 const VISION_MAX_BASE64 = 12 * 1024 * 1024;
 
+const VISION_SHEET_PROMPT = 'You are marking a photo of a student\'s handwritten sheet of problems. '
+  + 'For each question listed below, find his working and final answer in the photo and fill one object. '
+  + 'wrote: quote briefly what he wrote for that question. verdict: right | wrong | unreadable. '
+  + 'label: exactly one of ' + VISION_LABELS.join(', ') + '. '
+  + 'why: one short line in plain words that teaches him what went wrong; empty when it is right. '
+  + 'Rules: rounding differences under 1% are not mistakes, a rounded intermediate value is correct working, '
+  + 'and the order of factors in a multiplication is not a mistake (1/2(3x4) is the same as 1/2(4x3)). '
+  + 'Only flag a real error: a wrong principle, a wrong component, a missing effect, a wrong sign or direction, a wrong unit, or wrong arithmetic. '
+  + 'If a question is not visible in the photo, set verdict unreadable and label unreadable. Answer in English.';
+const VISION_SHEET_SCHEMA = {
+  type: 'object',
+  properties: {
+    questions: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          number: { type: 'integer' },
+          wrote: { type: 'string' },
+          verdict: { type: 'string', enum: ['right', 'wrong', 'unreadable'] },
+          label: { type: 'string', enum: VISION_LABELS },
+          why: { type: 'string' },
+        },
+        required: ['number', 'verdict', 'label'],
+      },
+    },
+  },
+  required: ['questions'],
+};
+
+// One image call. Throws with .status/.detail on a provider error.
+async function visionGenerate(img, mime, prompt, schema) {
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), 45000);
+  try {
+    const generationConfig = { temperature: 0, maxOutputTokens: schema ? 4096 : 1024 };
+    if (schema) {
+      generationConfig.responseMimeType = 'application/json';
+      generationConfig.responseSchema = schema;
+    }
+    const r = await fetch('https://generativelanguage.googleapis.com/v1beta/models/'
+      + encodeURIComponent(MODEL) + ':generateContent', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-goog-api-key': GEMINI_API_KEY },
+      body: JSON.stringify({
+        contents: [{ role: 'user', parts: [{ text: prompt }, { inline_data: { mime_type: mime, data: img } }] }],
+        generationConfig: generationConfig,
+      }),
+      signal: ac.signal,
+    });
+    const raw = await r.text();
+    if (!r.ok) {
+      const err = new Error('gemini_' + r.status);
+      err.status = r.status;
+      err.detail = raw.slice(0, 2000);
+      throw err;
+    }
+    const data = JSON.parse(raw);
+    const cand = (data.candidates || [])[0];
+    const text = cand && cand.content && cand.content.parts
+      ? cand.content.parts.map((x) => x.text || '').join('')
+      : '';
+    return { text: text, finish: (cand && cand.finishReason) || null };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function parseVisionText(text) {
+  const verdictLine = (text.match(/^\s*VERDICT:\s*(right|wrong|unreadable)/im) || [])[1] || null;
+  const labelRaw = (text.match(/^\s*LABEL:\s*([a-z_]+)/im) || [])[1] || null;
+  const label = labelRaw && VISION_LABELS.indexOf(labelRaw) >= 0 ? labelRaw : null;
+  const whyRaw = (text.match(/^\s*WHY:\s*(.+)$/im) || [])[1] || null;
+  return {
+    verdict: verdictLine ? verdictLine.toLowerCase() : (label ? (label === 'correct' ? 'right' : 'wrong') : null),
+    label: label,
+    why: whyRaw ? whyRaw.trim().slice(0, 400) : null,
+  };
+}
+
+// A wrong verdict is only reported when a second look agrees. A false accusation is the failure that
+// would make a student stop trusting the marking, so anything unclear comes back as needs_review.
+function reconcileVerdict(first, second) {
+  if (!first) return { verdict: 'needs_review', label: null, why: null, reviewed: false };
+  if (first.verdict === 'right' || first.verdict === 'unreadable') {
+    return { verdict: first.verdict, label: first.label, why: first.why, reviewed: false };
+  }
+  if (!second) return { verdict: 'needs_review', label: null, why: first.why, reviewed: true };
+  if (second.verdict === 'right') return { verdict: 'needs_review', label: null, why: first.why, reviewed: true };
+  if (second.verdict === 'wrong' && first.label && second.label && first.label === second.label) {
+    return { verdict: 'wrong', label: first.label, why: first.why || second.why, reviewed: true };
+  }
+  return { verdict: 'needs_review', label: null, why: first.why || second.why, reviewed: true };
+}
+
 // ---------- the in-app chat ----------
 const ASK_SYSTEM = 'You are Study Time, a study helper inside a student app. Answer briefly and clearly, in the same language as the question. Use short paragraphs or a few bullets. Never invent facts; if you are unsure, say so.';
 
@@ -2079,7 +2174,9 @@ const server = http.createServer(async (req, res) => {
     }
 
 
-    // POST /api/vision-probe: read a photo of handwritten working and mark it
+    // POST /api/vision-probe: read a photo of handwritten working and mark it.
+    // One question: {image_base64, mime} -> verdict/label/why.
+    // A whole sheet: add questions: [{number, text}] -> items[] with one entry per question.
     if (req.method === 'POST' && url.pathname === '/api/vision-probe') {
       if (APP_KEY && req.headers['x-api-key'] !== APP_KEY) {
         return json(res, 401, { ok: false, error: 'unauthorized' });
@@ -2104,67 +2201,128 @@ const server = http.createServer(async (req, res) => {
       if (VISION_MIMES.indexOf(mime) < 0) {
         return json(res, 400, { ok: false, error: 'bad_mime', allowed: VISION_MIMES });
       }
-      const prompt = (typeof body.prompt === 'string' && body.prompt.trim() ? body.prompt.trim() : VISION_PROMPT).slice(0, 4000);
+      const sheet = Array.isArray(body.questions)
+        ? body.questions.slice(0, 30).map((q, i) => {
+          if (q && typeof q === 'object') {
+            const n = Number(q.number);
+            return { number: Number.isFinite(n) ? n : i + 1, text: String(q.text || '').slice(0, 500) };
+          }
+          return { number: i + 1, text: String(q || '').slice(0, 500) };
+        })
+        : null;
       const started = Date.now();
-      const ac = new AbortController();
-      const timer = setTimeout(() => ac.abort(), 45000);
+      let calls = 0;
       try {
-        const r = await fetch('https://generativelanguage.googleapis.com/v1beta/models/'
-          + encodeURIComponent(MODEL) + ':generateContent', {
-          method: 'POST',
-          headers: { 'content-type': 'application/json', 'x-goog-api-key': GEMINI_API_KEY },
-          body: JSON.stringify({
-            contents: [{
-              role: 'user',
-              parts: [{ text: prompt }, { inline_data: { mime_type: mime, data: img } }],
-            }],
-            generationConfig: { temperature: 0, maxOutputTokens: 1024 },
-          }),
-          signal: ac.signal,
-        });
-        const raw = await r.text();
-        if (!r.ok) {
-          // hand the provider's own words back, so a quota or tier problem is visible, not guessed
-          return json(res, r.status, {
-            ok: false,
-            status: r.status,
-            error: 'provider_error',
-            provider_body: raw.slice(0, 2000),
+        if (sheet && sheet.length) {
+          const list = sheet.map((q) => 'Q' + q.number + (q.text ? ': ' + q.text : '')).join('\n');
+          const prompt = ((typeof body.prompt === 'string' && body.prompt.trim()) ? body.prompt.trim() + '\n\n' : VISION_SHEET_PROMPT + '\n\nQUESTIONS:\n') + list;
+          const first = await visionGenerate(img, mime, prompt, VISION_SHEET_SCHEMA);
+          calls++;
+          let items = [];
+          try {
+            const parsed = JSON.parse(first.text);
+            items = Array.isArray(parsed.questions) ? parsed.questions : [];
+          } catch (e) {
+            items = [];
+          }
+          items = items.map((it, i) => {
+            const num = Number(it && it.number);
+            const label = it && VISION_LABELS.indexOf(it.label) >= 0 ? it.label : null;
+            const verdict = it && ['right', 'wrong', 'unreadable'].indexOf(it.verdict) >= 0
+              ? it.verdict : (label ? (label === 'correct' ? 'right' : 'wrong') : null);
+            return {
+              number: Number.isFinite(num) ? num : i + 1,
+              wrote: String((it && it.wrote) || '').slice(0, 400),
+              verdict: verdict,
+              label: label,
+              why: String((it && it.why) || '').slice(0, 400),
+            };
+          });
+          const wrongOnes = items.filter((it) => it.verdict === 'wrong');
+          if (wrongOnes.length) {
+            const second = await visionGenerate(img, mime, prompt, VISION_SHEET_SCHEMA);
+            calls++;
+            let again = [];
+            try {
+              const parsed2 = JSON.parse(second.text);
+              again = Array.isArray(parsed2.questions) ? parsed2.questions : [];
+            } catch (e) {
+              again = [];
+            }
+            items = items.map((it) => {
+              if (it.verdict !== 'wrong') return it;
+              const match = again.filter((x) => Number(x && x.number) === it.number)[0];
+              const label2 = match && VISION_LABELS.indexOf(match.label) >= 0 ? match.label : null;
+              const verdict2 = match && ['right', 'wrong', 'unreadable'].indexOf(match.verdict) >= 0 ? match.verdict : null;
+              const rec = reconcileVerdict({ verdict: 'wrong', label: it.label, why: it.why }, { verdict: verdict2, label: label2, why: String((match && match.why) || '') });
+              return {
+                number: it.number,
+                wrote: it.wrote,
+                verdict: rec.verdict,
+                label: rec.label,
+                why: rec.why || it.why,
+              };
+            });
+          }
+          return json(res, 200, {
+            ok: true,
+            mode: 'sheet',
+            items: items,
+            label_vocabulary: VISION_LABELS,
+            verdicts: ['right', 'wrong', 'needs_review', 'unreadable'],
+            calls: calls,
             model: MODEL,
+            provider: 'gemini',
             ms: Date.now() - started,
           });
         }
-        const data = JSON.parse(raw);
-        const cand = (data.candidates || [])[0];
-        const text = cand && cand.content && cand.content.parts
-          ? cand.content.parts.map((x) => x.text || '').join('')
-          : '';
-        const verdictLine = (text.match(/^\s*VERDICT:\s*(right|wrong|unreadable)/im) || [])[1] || null;
-        const labelRaw = (text.match(/^\s*LABEL:\s*([a-z_]+)/im) || [])[1] || null;
-        const label = labelRaw && VISION_LABELS.indexOf(labelRaw) >= 0 ? labelRaw : null;
-        const whyRaw = (text.match(/^\s*WHY:\s*(.+)$/im) || [])[1] || null;
-        const why = whyRaw ? whyRaw.trim().slice(0, 400) : null;
+
+        const prompt = ((typeof body.prompt === 'string' && body.prompt.trim()) ? body.prompt.trim() : VISION_PROMPT).slice(0, 4000);
+        const first = await visionGenerate(img, mime, prompt);
+        calls++;
+        const firstParsed = parseVisionText(first.text);
+        let secondParsed = null;
+        if (firstParsed.verdict === 'wrong') {
+          const second = await visionGenerate(img, mime, prompt);
+          calls++;
+          secondParsed = parseVisionText(second.text);
+        }
+        const rec = reconcileVerdict(firstParsed, secondParsed);
         return json(res, 200, {
           ok: true,
-          text: text,
-          label: label,
-          why: why,
-          verdict: verdictLine ? verdictLine.toLowerCase() : (label ? (label === 'correct' ? 'right' : 'wrong') : null),
+          mode: 'question',
+          text: first.text,
+          verdict: rec.verdict,
+          label: rec.label,
+          why: rec.why,
+          reviewed: rec.reviewed,
           label_vocabulary: VISION_LABELS,
+          verdicts: ['right', 'wrong', 'needs_review', 'unreadable'],
+          calls: calls,
           model: MODEL,
           provider: 'gemini',
           ms: Date.now() - started,
-          finish_reason: (cand && cand.finishReason) || null,
+          finish_reason: first.finish,
         });
       } catch (e) {
+        if (e && e.status) {
+          return json(res, e.status, {
+            ok: false,
+            status: e.status,
+            error: 'provider_error',
+            provider_body: e.detail || null,
+            model: MODEL,
+            calls: calls,
+            ms: Date.now() - started,
+          });
+        }
         const timedOut = e && (e.name === 'AbortError' || String(e.message || '').indexOf('aborted') >= 0);
         return json(res, timedOut ? 504 : 502, {
           ok: false,
           error: timedOut ? 'timeout' : 'probe_failed',
           detail: String((e && e.message) || e).slice(0, 300),
+          calls: calls,
         });
-      } finally {
-        clearTimeout(timer);
       }
     }
 
