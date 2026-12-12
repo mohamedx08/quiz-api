@@ -484,17 +484,24 @@ async function callOpenAI(prompt, sourceText, modelOverride) {
 
 
 // The Mistake Detector reads handwritten working from a photo, with the same key and model as /api/ask.
-const VISION_MISTAKES = ['wrong_formula', 'wrong_substitution', 'sign_error', 'unit_error', 'arithmetic_error', 'none'];
+const VISION_LABELS = ['wrong_principle', 'wrong_component', 'missing_effect', 'wrong_sign_or_direction', 'unit_error', 'arithmetic_error', 'correct', 'unreadable'];
 const VISION_PROMPT = 'You are looking at a photo of a student\'s handwritten working for a problem. '
   + 'Read the writing, then answer in exactly this shape, nothing else:\n'
   + 'STEPS: the steps you can read, quoted briefly, one per line\n'
   + 'VERDICT: right | wrong | unreadable\n'
-  + 'MISTAKE: one of wrong_formula, wrong_substitution, sign_error, unit_error, arithmetic_error, none\n'
-  + 'WHY: one short line\n'
+  + 'LABEL: exactly one of ' + VISION_LABELS.join(', ') + '\n'
+  + 'WHY: one short line, in plain words, that teaches the student what went wrong\n'
+  + 'How to pick the label: wrong_principle = a wrong law or method (for example treating a two-force member as a general member); '
+  + 'wrong_component = a force resolved or used along the wrong axis or angle; missing_effect = a load, a moment arm or a reaction left out; '
+  + 'wrong_sign_or_direction = a sign or a direction is wrong; unit_error = a wrong or missing unit; '
+  + 'arithmetic_error = the method is right and the arithmetic is wrong; correct = the working and the final answer are right; '
+  + 'unreadable = the handwriting cannot be read.\n'
   + 'Rules: rounding differences under 1% are NOT mistakes, and a rounded intermediate value is correct working. '
-  + 'A student who writes 0.327 instead of 0.3268 is not wrong. Only flag a real error: wrong formula, wrong substitution, '
-  + 'wrong arithmetic, wrong sign, wrong unit, or a step that does not follow. If the handwriting cannot be read, '
-  + 'set VERDICT: unreadable and explain briefly in WHY. Answer in English.';
+  + 'A student who writes 0.327 instead of 0.3268 is not wrong. The order of factors in a multiplication is not a mistake either: '
+  + '1/2(3x4) is the same as 1/2(4x3), and a dimension written in a different order is still correct. '
+  + 'Only flag a real error: a wrong principle, a wrong component, a missing effect, a wrong sign or direction, a wrong unit, or wrong arithmetic. '
+  + 'Decide silently first: do NOT think out loud, do NOT re-check inside the answer, and do not write any sentence outside the four lines. '
+  + 'Answer in English.';
 const VISION_MIMES = ['image/jpeg', 'image/png', 'image/webp', 'image/heic', 'image/heif'];
 const VISION_MAX_BASE64 = 12 * 1024 * 1024;
 
@@ -2111,7 +2118,7 @@ const server = http.createServer(async (req, res) => {
               role: 'user',
               parts: [{ text: prompt }, { inline_data: { mime_type: mime, data: img } }],
             }],
-            generationConfig: { temperature: 0.2, maxOutputTokens: 1024 },
+            generationConfig: { temperature: 0, maxOutputTokens: 1024 },
           }),
           signal: ac.signal,
         });
@@ -2133,14 +2140,17 @@ const server = http.createServer(async (req, res) => {
           ? cand.content.parts.map((x) => x.text || '').join('')
           : '';
         const verdictLine = (text.match(/^\s*VERDICT:\s*(right|wrong|unreadable)/im) || [])[1] || null;
-        const mistakeRaw = (text.match(/^\s*MISTAKE:\s*([a-z_]+)/im) || [])[1] || null;
-        const mistake = mistakeRaw && VISION_MISTAKES.indexOf(mistakeRaw) >= 0 ? mistakeRaw : null;
+        const labelRaw = (text.match(/^\s*LABEL:\s*([a-z_]+)/im) || [])[1] || null;
+        const label = labelRaw && VISION_LABELS.indexOf(labelRaw) >= 0 ? labelRaw : null;
+        const whyRaw = (text.match(/^\s*WHY:\s*(.+)$/im) || [])[1] || null;
+        const why = whyRaw ? whyRaw.trim().slice(0, 400) : null;
         return json(res, 200, {
           ok: true,
           text: text,
-          verdict: verdictLine ? verdictLine.toLowerCase() : null,
-          mistake: mistake,
-          mistake_vocabulary: VISION_MISTAKES,
+          label: label,
+          why: why,
+          verdict: verdictLine ? verdictLine.toLowerCase() : (label ? (label === 'correct' ? 'right' : 'wrong') : null),
+          label_vocabulary: VISION_LABELS,
           model: MODEL,
           provider: 'gemini',
           ms: Date.now() - started,
