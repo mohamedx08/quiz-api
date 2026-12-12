@@ -546,7 +546,7 @@ async function callOpenAI(prompt, sourceText, modelOverride) {
     response_format: { type: 'json_object' },
     messages: [
       { role: 'system', content: 'You write quiz questions and reply with JSON only.' },
-      { role: 'user', content: prompt + '\n\nReply with JSON: {"title": string, "questions": [{"q": string, "options": [4 strings], "answer": number, "explain": string}]}\n\n--- SOURCE START ---\n' + sourceText.slice(0, 60000) + '\n--- SOURCE END ---' },
+      { role: 'user', content: prompt + '\n\nReply with JSON: {"title": string, "questions": [{"q": string, "options": [4 strings], "answer": number, "explain": string, "why_wrong": [4 strings, empty string for the correct option], "topic": string, "level": "easy"|"medium"|"hard"}]}\n\n--- SOURCE START ---\n' + sourceText.slice(0, 60000) + '\n--- SOURCE END ---' },
     ],
   };
   const ac = new AbortController();
