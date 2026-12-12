@@ -492,9 +492,11 @@ const VISION_PROMPT = 'You are looking at a photo of a student\'s handwritten wo
   + 'MISTAKE: one of wrong_formula, wrong_substitution, sign_error, unit_error, arithmetic_error, none\n'
   + 'WHY: one short line\n'
   + 'Rules: rounding differences under 1% are NOT mistakes, and a rounded intermediate value is correct working. '
-  + 'A student who writes 0.327 instead of 0.3268 is not wrong. Only flag a real error: wrong formula, wrong substitution, '
-  + 'wrong arithmetic, wrong sign, wrong unit, or a step that does not follow. If the handwriting cannot be read, '
-  + 'set VERDICT: unreadable and explain briefly in WHY. Answer in English.';
+  + 'A student who writes 0.327 instead of 0.3268 is not wrong. The order of factors in a multiplication is not a mistake either: '
+  + '1/2(3x4) is the same as 1/2(4x3), and a labelled dimension written in a different order is still correct. '
+  + 'Only flag a real error: wrong formula, wrong substitution, wrong arithmetic, wrong sign, wrong unit, or a step that does not follow. '
+  + 'Decide silently first: do NOT think out loud, do NOT re-check inside the answer, and do not write any sentence outside the four lines. '
+  + 'If the handwriting cannot be read, set VERDICT: unreadable and explain briefly in WHY. Answer in English.';
 const VISION_MIMES = ['image/jpeg', 'image/png', 'image/webp', 'image/heic', 'image/heif'];
 const VISION_MAX_BASE64 = 12 * 1024 * 1024;
 
@@ -2111,7 +2113,7 @@ const server = http.createServer(async (req, res) => {
               role: 'user',
               parts: [{ text: prompt }, { inline_data: { mime_type: mime, data: img } }],
             }],
-            generationConfig: { temperature: 0.2, maxOutputTokens: 1024 },
+            generationConfig: { temperature: 0, maxOutputTokens: 1024 },
           }),
           signal: ac.signal,
         });
