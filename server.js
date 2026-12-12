@@ -683,6 +683,117 @@ async function askGemini(question, history) {
   }
 }
 
+// ---------- exam paper: many sources, one paper, with honest coverage ----------
+const EXAM_SCHEMA = {
+  type: 'object',
+  properties: {
+    title: { type: 'string' },
+    questions: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          q: { type: 'string' },
+          options: { type: 'array', items: { type: 'string' } },
+          answer: { type: 'integer' },
+          topic: { type: 'string' },
+          level: { type: 'string', enum: ['easy', 'medium', 'hard'] },
+          source: { type: 'string' },
+          explain: { type: 'string' },
+          figure: {
+            type: 'object',
+            properties: {
+              type: { type: 'string', enum: ['axes', 'flow', 'cycle', 'tree', 'layers', 'labeled', 'table'] },
+              title: { type: 'string' },
+              labels: { type: 'array', items: { type: 'string' } },
+            },
+          },
+        },
+        required: ['q', 'options', 'answer', 'topic', 'level', 'source', 'explain'],
+      },
+    },
+  },
+  required: ['title', 'questions'],
+};
+
+// Material per topic, and how many questions each topic actually got.
+function buildCoverage(sources, questions, requestedCount, extraTopics) {
+  const byKey = new Map();
+  const addTopic = (name) => {
+    const display = String(name || '').trim().slice(0, 60);
+    if (!display) return null;
+    const key = display.toLowerCase();
+    if (!byKey.has(key)) byKey.set(key, { topic: display, asked: 0, material_chars: 0, thin: false });
+    return byKey.get(key);
+  };
+  (Array.isArray(extraTopics) ? extraTopics : []).forEach((t) => addTopic(t));
+  sources.forEach((src) => {
+    const entry = addTopic(src.topic || src.name || 'General');
+    if (entry) entry.material_chars += String(src.text || '').length;
+  });
+  questions.forEach((q) => {
+    const raw = String((q && q.topic) || '').trim();
+    let entry = raw ? byKey.get(raw.toLowerCase()) : null;
+    if (!entry) {
+      // the model named a topic the sources did not; keep it, with no material behind it
+      entry = addTopic(raw || 'General');
+    }
+    if (entry) entry.asked += 1;
+  });
+  const topics = Array.from(byKey.values()).map((t) => {
+    const need = Math.max(1, t.asked) * 600;
+    return {
+      topic: t.topic,
+      asked: t.asked,
+      material_chars: t.material_chars,
+      thin: t.material_chars < need,
+    };
+  });
+  const notes = [];
+  topics.forEach((t) => {
+    if (t.material_chars === 0) notes.push('No material was sent for "' + t.topic + '", so it has no questions.');
+    else if (t.thin) notes.push('"' + t.topic + '" had only ' + t.material_chars + ' characters of material for ' + t.asked + ' question(s).');
+  });
+  const returned = questions.length;
+  if (returned < requestedCount) {
+    notes.push('Asked for ' + requestedCount + ' questions and wrote ' + returned + '; the sources did not support more without inventing material.');
+  }
+  return {
+    topics: topics,
+    missing: topics.filter((t) => t.material_chars === 0).map((t) => t.topic),
+    requested: requestedCount,
+    returned: returned,
+    notes: notes,
+  };
+}
+
+function examPrompt(sources, count, minutes, lang, level) {
+  const langLine = lang === 'ar'
+    ? 'Write every question, option and explanation in Arabic (Egyptian-friendly Modern Standard Arabic is fine), keeping technical terms in English where that is how they are taught.'
+    : 'Write every question, option and explanation in English.';
+  const list = sources.map((src, i) => {
+    const name = String(src.name || ('source ' + (i + 1))).slice(0, 120);
+    const topic = String(src.topic || src.name || 'General').slice(0, 60);
+    return '--- SOURCE ' + (i + 1) + ' | name: ' + name + ' | topic: ' + topic + ' | ' + String(src.text || '').length + ' chars ---\n'
+      + String(src.text || '').slice(0, 60000);
+  }).join('\n\n');
+  return [
+    'You are writing an exam paper from the sources below and nothing else.',
+    'Write exactly ' + count + ' multiple-choice questions for an exam that lasts ' + minutes + ' minutes.',
+    'Difficulty: ' + level + '.',
+    langLine,
+    'Rules:',
+    '- Exactly 4 options per question, exactly one correct, plausible distractors built from common mistakes.',
+    '- Every question carries "topic" (the short topic name from its source), "level", and "source" (the exact source name it came from).',
+    '- No question may come from material that is not in the sources. Only write fewer than ' + count + ' when the sources genuinely cannot support that many fair questions, and never invent material.',
+    '- Spread the questions across the sources: aim for an even share, and never take more than 40 percent of the paper from one source when there are two or more sources.',
+    '- "explain": first the idea being tested, then the steps of the solution, in the /api/quiz style.',
+    '- Only when a question truly needs a picture, add a "figure" object: {"type": one of axes|flow|cycle|tree|layers|labeled|table, "title": short, "labels": up to 5 short labels}.',
+    '',
+    list,
+  ].join('\n');
+}
+
 // Gemini first, Groq when Gemini is missing, overloaded or broken.
 async function askAI(question, history) {
   if (GEMINI_API_KEY) {
@@ -1875,7 +1986,7 @@ const server = http.createServer(async (req, res) => {
         fallback_model: OPENAI_API_KEY ? OPENAI_MODEL : null,
         key_configured: Boolean(GEMINI_API_KEY) || Boolean(OPENAI_API_KEY),
         database_configured: Boolean(DATABASE_URL),
-        usage: 'POST /api/quiz {text} or {file:{mime,base64}} + optional count, lang, difficulty; accounts: /api/auth/signup {email,password,username}, /api/auth/login, /api/auth/username, /api/users/search?q=, /api/friends, /api/messages; planner: POST /api/plan {tasks, free_days, classes, hours_per_day}, POST /api/plan/suggest {plan, preferences}; classes: GET/POST/DELETE /api/classes; grades: GET/POST/DELETE /api/grades; sheets: POST /api/quiz-sheet {text, questions, count}; analysis: POST /api/analysis; chat: POST /api/ask {question, history}; vision: POST /api/vision-probe {image_base64, mime, prompt}',
+        usage: 'POST /api/quiz {text} or {file:{mime,base64}} + optional count, lang, difficulty; accounts: /api/auth/signup {email,password,username}, /api/auth/login, /api/auth/username, /api/users/search?q=, /api/friends, /api/messages; planner: POST /api/plan {tasks, free_days, classes, hours_per_day}, POST /api/plan/suggest {plan, preferences}; classes: GET/POST/DELETE /api/classes; grades: GET/POST/DELETE /api/grades; sheets: POST /api/quiz-sheet {text, questions, count}; analysis: POST /api/analysis; chat: POST /api/ask {question, history}; vision: POST /api/vision-probe {image_base64, mime, prompt}; exam: POST /api/exam-paper {sources, count, minutes, lang, level, coverage_only}',
       });
     }
 
@@ -2322,6 +2433,159 @@ const server = http.createServer(async (req, res) => {
           error: timedOut ? 'timeout' : 'probe_failed',
           detail: String((e && e.message) || e).slice(0, 300),
           calls: calls,
+        });
+      }
+    }
+
+
+    // POST /api/exam-paper: one paper from many sources, with honest coverage
+    if (req.method === 'POST' && url.pathname === '/api/exam-paper') {
+      if (APP_KEY && req.headers['x-api-key'] !== APP_KEY) {
+        return json(res, 401, { ok: false, error: 'unauthorized' });
+      }
+      if (!GEMINI_API_KEY && !OPENAI_API_KEY) {
+        return json(res, 503, { ok: false, error: 'server_missing_api_key', provider: PROVIDER });
+      }
+      const auth = readToken(req.headers.authorization);
+      const wait = auth ? aiThrottle(auth.userId, 'exam_paper', 60000, 20) : askThrottle(req.socket && req.socket.remoteAddress);
+      if (wait) return json(res, 429, { ok: false, error: 'slow_down', retry_after_seconds: wait });
+      let body;
+      try {
+        body = JSON.parse((await readBody(req)) || '{}');
+      } catch (e) {
+        return json(res, 400, { ok: false, error: 'bad_request', message: 'invalid_json' });
+      }
+      const rawSources = Array.isArray(body.sources) ? body.sources : [];
+      if (!rawSources.length) return json(res, 400, { ok: false, error: 'no_sources', message: 'sources must be 1-12 entries' });
+      if (rawSources.length > 12) return json(res, 400, { ok: false, error: 'bad_request', message: 'at most 12 sources' });
+      const sources = [];
+      let total = 0;
+      for (const src of rawSources) {
+        const text = String((src && src.text) || '');
+        if (!text.trim()) return json(res, 400, { ok: false, error: 'no_sources', message: 'a source was empty' });
+        if (text.length > 60000) return json(res, 413, { ok: false, error: 'too_large', message: 'each source is limited to 60000 characters' });
+        total += text.length;
+        if (total > 200000) return json(res, 413, { ok: false, error: 'too_large', message: 'sources are limited to 200000 characters in total' });
+        sources.push({
+          name: String((src && src.name) || 'source ' + (sources.length + 1)).slice(0, 120),
+          topic: String((src && src.topic) || '').slice(0, 60) || undefined,
+          text: text,
+        });
+      }
+      const count = Math.min(Math.max(parseInt(body.count, 10) || 5, 5), 60);
+      const minutes = Math.min(Math.max(parseInt(body.minutes, 10) || 60, 5), 300);
+      const lang = body.lang === 'ar' ? 'ar' : 'en';
+      const level = ['easy', 'medium', 'hard'].indexOf(body.level) >= 0 ? body.level : 'medium';
+      const coverageOnly = body.coverage_only === true;
+      const requestedTopics = Array.isArray(body.topics) ? body.topics.map((t) => String(t || '').slice(0, 60)).filter(Boolean) : [];
+      const started = Date.now();
+
+      if (coverageOnly) {
+        const cov = buildCoverage(sources, [], count, requestedTopics);
+        return json(res, 200, {
+          ok: true,
+          title: 'Coverage check',
+          questions: [],
+          coverage: cov,
+          calls: 0,
+          model: MODEL,
+          provider: PROVIDER === 'openai' ? 'groq' : 'gemini',
+          ms: Date.now() - started,
+        });
+      }
+
+      const prompt = examPrompt(sources, count, minutes, lang, level);
+      const joined = sources.map((src) => String(src.text || '').slice(0, 60000)).join('\n\n').slice(0, 300000);
+      try {
+        const maxPerSource = sources.length > 1 ? Math.max(Math.ceil(count / sources.length), Math.ceil(count * 0.4)) : count;
+        const perSource = {};
+        const seen = {};
+        const questions = [];
+        let calls = 0;
+        let title = '';
+        let via = '';
+        const absorb = (data) => {
+          if (!data) return;
+          if (!title && data.title) title = String(data.title);
+          const raw = Array.isArray(data.questions) ? data.questions : [];
+          for (let i = 0; i < raw.length && questions.length < count; i++) {
+            const q = raw[i] || {};
+            const options = (q.options || []).slice(0, 4).map((o) => String(o).trim());
+            if (!String(q.q || '').trim() || options.length < 2) continue;
+            const qkey = String(q.q).toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim().slice(0, 120);
+            if (qkey && seen[qkey]) continue;
+            let answer = Number(q.answer);
+            if (!(answer >= 0 && answer < options.length)) answer = 0;
+            const srcName = String(q.source || '').slice(0, 120);
+            const skey = srcName.toLowerCase();
+            if (sources.length > 1 && (perSource[skey] || 0) >= maxPerSource) continue;
+            perSource[skey] = (perSource[skey] || 0) + 1;
+            if (qkey) seen[qkey] = 1;
+            const fig = q.figure && typeof q.figure === 'object' ? q.figure : null;
+            const figType = fig && ['axes', 'flow', 'cycle', 'tree', 'layers', 'labeled', 'table'].indexOf(String(fig.type)) >= 0 ? String(fig.type) : '';
+            const item = {
+              id: questions.length + 1,
+              q: String(q.q).trim(),
+              options: options,
+              answer: answer,
+              topic: String(q.topic || srcName || 'General').slice(0, 60),
+              level: ['easy', 'medium', 'hard'].indexOf(q.level) >= 0 ? q.level : level,
+              source: srcName || (sources[0] && sources[0].name) || 'source 1',
+              explain: String(q.explain || '').trim(),
+            };
+            if (figType) {
+              item.figure = {
+                type: figType,
+                title: String(fig.title || '').slice(0, 60),
+                labels: Array.isArray(fig.labels) ? fig.labels.slice(0, 5).map((l) => String(l).slice(0, 28)) : [],
+              };
+            }
+            questions.push(item);
+          }
+        };
+        const gen = await generateQuiz(prompt, joined, [{ text: prompt }], EXAM_SCHEMA);
+        calls++;
+        via = gen.via || via;
+        absorb(gen.data);
+        // one top-up call when the first pass came back short
+        if (questions.length < count && questions.length > 0) {
+          const need = count - questions.length;
+          const ask = examPrompt(sources, need, minutes, lang, level)
+            + '\n\nThe paper already has these questions. Write ' + need + ' more, different from all of them:\n'
+            + questions.map((q, i) => (i + 1) + '. ' + q.q).join('\n');
+          try {
+            const gen2 = await generateQuiz(ask, joined, [{ text: ask }], EXAM_SCHEMA);
+            calls++;
+            via = gen2.via || via;
+            absorb(gen2.data);
+          } catch (e2) {
+            if (!questions.length) throw e2;
+          }
+        }
+        if (!questions.length) {
+          return json(res, 502, { ok: false, error: 'bad_shape', message: 'the model did not return usable questions' });
+        }
+        const coverage = buildCoverage(sources, questions, count, requestedTopics);
+        return json(res, 200, {
+          ok: true,
+          title: String(title || 'Exam paper').slice(0, 120),
+          questions: questions,
+          coverage: coverage,
+          calls: calls,
+          model: via === 'gemini' ? MODEL : OPENAI_MODEL,
+          provider: via,
+          ms: Date.now() - started,
+        });
+      } catch (e) {
+        if (e && e.status) {
+          return json(res, e.status, { ok: false, error: 'provider_error', provider_body: e.detail || null, model: MODEL, ms: Date.now() - started });
+        }
+        const busy = isRateLimitError(e);
+        return json(res, busy ? 429 : 502, {
+          ok: false,
+          error: busy ? 'slow_down' : 'generation_failed',
+          message: String((e && e.message) || 'failed').slice(0, 200),
+          ms: Date.now() - started,
         });
       }
     }
