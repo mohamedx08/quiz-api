@@ -80,7 +80,27 @@ function readBody(req) {
   });
 }
 
-function buildPrompt({ count, lang, difficulty, hasFile, topics }) {
+function questionQualityRules(avoid) {
+  const lines = [
+    'EXAM SHAPE - this is the product, follow it exactly:',
+    '- Every question is multiple choice with exactly 4 options and exactly one correct answer.',
+    '- Every wrong option must be a mistake a real student makes, never filler. Build them from: two similar things swapped (for example a thermocouple vs a thermoresistance, or one structure vs the structure next to it), the correct relation with a wrong sign, unit or direction, a statement that is true but about a different quantity or structure, and the answer a student gets by skipping one step of the solution.',
+    '- Never put one obvious answer between three throwaway options. If you cannot build three real confusions, choose a different question.',
+    '- No question may be answerable from its own wording. Never write a stem that states the answer, contains the definition being tested, or rules out every option but one. The student must have to recall the lecture to answer.',
+    '- Cover the lecture from start to end, including the small details and the side remarks, and give more questions to the parts the lecture stresses, repeats or works through. Do not spend the set on the first page.',
+    '- No trivia (dates, people, page or chapter numbers) and nothing that cannot be answered from this lecture alone. If the lecture does not support a question, that question does not exist.',
+    '- No two questions may test the same fact, even with different wording. If a question repeats an earlier one, replace it with a different fact from the lecture.',
+    '- "explain" is the teaching part and must be complete: the correct answer in the first few words, then the worked steps that reach it (numbers substituted, not just named), defining each term before using it, with one concrete example, and a last line naming the traps this topic is examined with.',
+    '- "why_wrong" is an array with exactly one entry per option in the same order as "options": the correct option gets an empty string, and every wrong option gets one line saying which confusion produced it and why it fails.',
+  ];
+  if (avoid && avoid.length) {
+    lines.push('- These questions already exist for this student. Do not repeat any of them: test the same ideas with new numbers, new wording and new options:');
+    lines.push(avoid.map((q, i) => (i + 1) + '. ' + q).join('\n'));
+  }
+  return lines;
+}
+
+function buildPrompt({ count, lang, difficulty, hasFile, topics, avoid }) {
   const langLine =
     lang === 'en'
       ? 'Write every question, option and explanation in English.'
@@ -98,16 +118,10 @@ function buildPrompt({ count, lang, difficulty, hasFile, topics }) {
       : difficulty === 'hard'
       ? 'Difficulty: hard - multi-step problems, edge cases and tricky distractors.'
       : 'Difficulty: medium - understanding and application, like a normal university quiz.',
-    'Rules:',
-    '- Exactly 4 options per question, exactly one correct.',
-    '- Distractors must be plausible and based on common mistakes.',
-    '- Balance the quiz: roughly half of the questions must be theory (definitions, concepts, "which statement is correct", understanding of the principles), and roughly half must be computational (use the numbers, formulas or worked examples in the source).',
-    '- If the source has no numbers or formulas, make every question conceptual instead of inventing calculations.',
-    '- Do not turn the quiz into pure arithmetic: a student must also show they understand the ideas.',
+    'Balance the set: mix theory questions (definitions, concepts, which statement is correct, understanding of the principles) with computational ones that use the numbers, formulas and worked examples in the source.',
+    '- If the source has no numbers or formulas, make every question conceptual instead of inventing calculations. Do not turn the quiz into pure arithmetic.',
     '- Keep each question self-contained and unambiguous.',
-    '- Add a short explanation (1-2 sentences) saying why the answer is right.',
-    '- Do not invent material that is not in the source.',
-  ].concat(topicLevelRules(topics)).concat([
+  ].concat(topicLevelRules(topics)).concat(questionQualityRules(avoid)).concat([
     langLine,
   ]).join('\n');
 }
@@ -124,16 +138,20 @@ function normTopics(raw) {
   return out.slice(0, 12);
 }
 
-function shuffleOptions(options, answer) {
-  const idx = options.map((o, i) => i);
-  for (let i = idx.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    const t = idx[i];
-    idx[i] = idx[j];
-    idx[j] = t;
+function arrangeOptions(options, answer, whyWrong, doShuffle) {
+  const order = options.map((o, i) => i);
+  if (doShuffle) {
+    for (let i = order.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      const t = order[i];
+      order[i] = order[j];
+      order[j] = t;
+    }
   }
-  const pos = idx.indexOf(answer);
-  return { options: idx.map((i) => options[i]), answer: pos < 0 ? 0 : pos };
+  const out = order.map((i) => options[i]);
+  const why = order.map((i) => (i === answer ? '' : String((whyWrong && whyWrong[i]) || '').trim()));
+  const pos = order.indexOf(answer);
+  return { options: out, answer: pos < 0 ? 0 : pos, why_wrong: why };
 }
 
 function topicLevelRules(topics) {
@@ -199,10 +217,11 @@ const RESPONSE_SCHEMA = {
           options: { type: 'array', items: { type: 'string' } },
           answer: { type: 'integer' },
           explain: { type: 'string' },
+          why_wrong: { type: 'array', items: { type: 'string' } },
           topic: { type: 'string' },
           level: { type: 'string', enum: ['easy', 'medium', 'hard'] },
         },
-        required: ['q', 'options', 'answer', 'explain', 'topic', 'level'],
+        required: ['q', 'options', 'answer', 'explain', 'why_wrong', 'topic', 'level'],
       },
     },
   },
@@ -223,6 +242,7 @@ const SHEET_SCHEMA = {
           options: { type: 'array', items: { type: 'string' } },
           answer: { type: 'integer' },
           explain: { type: 'string' },
+          why_wrong: { type: 'array', items: { type: 'string' } },
           topic: { type: 'string' },
           level: { type: 'string', enum: ['easy', 'medium', 'hard'] },
           source: { type: 'string', enum: ['sheet', 'ai'] },
@@ -235,7 +255,7 @@ const SHEET_SCHEMA = {
             },
           },
         },
-        required: ['q', 'options', 'answer', 'explain', 'topic', 'level', 'source'],
+        required: ['q', 'options', 'answer', 'explain', 'why_wrong', 'topic', 'level', 'source'],
       },
     },
   },
@@ -779,6 +799,7 @@ const EXAM_SCHEMA = {
           level: { type: 'string', enum: ['easy', 'medium', 'hard'] },
           source: { type: 'string' },
           explain: { type: 'string' },
+          why_wrong: { type: 'array', items: { type: 'string' } },
           figure: {
             type: 'object',
             properties: {
@@ -788,7 +809,7 @@ const EXAM_SCHEMA = {
             },
           },
         },
-        required: ['q', 'options', 'answer', 'topic', 'level', 'source', 'explain'],
+        required: ['q', 'options', 'answer', 'topic', 'level', 'source', 'explain', 'why_wrong'],
       },
     },
   },
@@ -861,16 +882,14 @@ function examPrompt(sources, count, minutes, lang, level) {
     'Write exactly ' + count + ' multiple-choice questions for an exam that lasts ' + minutes + ' minutes.',
     'Difficulty: ' + level + '.',
     langLine,
-    'Rules:',
-    '- Exactly 4 options per question, exactly one correct, plausible distractors built from common mistakes.',
     '- Every question carries "topic" (the short topic name from its source), "level", and "source" (the exact source name it came from).',
     '- No question may come from material that is not in the sources. Only write fewer than ' + count + ' when the sources genuinely cannot support that many fair questions, and never invent material.',
     '- Spread the questions across the sources: aim for an even share, and never take more than 40 percent of the paper from one source when there are two or more sources.',
-    '- "explain": first the idea being tested, then the steps of the solution, in the /api/quiz style.',
     '- Only when a question truly needs a picture, add a "figure" object: {"type": one of axes|flow|cycle|tree|layers|labeled|table, "title": short, "labels": up to 5 short labels}.',
+  ].concat(questionQualityRules(null)).concat([
     '',
     list,
-  ].join('\n');
+  ]).join('\n');
 }
 
 // Gemini first, Groq when Gemini is missing, overloaded or broken.
@@ -1552,7 +1571,7 @@ async function handleQuizSheet(req, res) {
   const lang = body.lang === 'en' ? 'en' : body.lang === 'ar' ? 'ar' : 'auto';
   const level = LEVELS.indexOf(String(body.level || '').toLowerCase()) >= 0 ? String(body.level).toLowerCase() : 'medium';
   const topics = normTopics(body.topics);
-  const shuffle = body.shuffle_options === true;
+  const shuffle = body.shuffle_options !== false;
   const langLine = lang === 'en'
     ? 'Write in English.'
     : lang === 'ar'
@@ -1562,7 +1581,7 @@ async function handleQuizSheet(req, res) {
     "You are a study assistant marking a student's sheet.",
     "The sheet's own questions are listed below, exactly as they appear in the material.",
     'For EACH of them write one multiple-choice question that keeps the wording as close as possible,',
-    'with 4 options, the index of the correct option, and a one-line explanation grounded in the source text.',
+    'with 4 options, the index of the correct option, and a full explanation grounded in the source text.',
     'Set "source": "sheet" on those.',
     'Then write ' + extra + ' extra questions on the same material, in the same shape, with "source": "ai".',
     langLine,
@@ -1571,7 +1590,7 @@ async function handleQuizSheet(req, res) {
     'Use "axes" for a chart, "flow" for steps in order, "cycle" for something that repeats,',
     '"tree" for a classification, "layers" for levels, "labeled" for a labelled structure, "table" for values.',
     'Never add a figure to a question that does not need one, and never describe an image you cannot draw this way.',
-  ].concat(topicLevelRules(topics)).concat([
+  ].concat(topicLevelRules(topics)).concat(questionQualityRules(null)).concat([
     '',
     'SHEET QUESTIONS:',
     sheet.map((q, i) => (i + 1) + '. ' + q).join('\n'),
@@ -1593,13 +1612,14 @@ async function handleQuizSheet(req, res) {
       const fig = q.figure && typeof q.figure === 'object' ? q.figure : null;
       const type = fig && ['axes', 'flow', 'cycle', 'tree', 'layers', 'labeled', 'table'].indexOf(String(fig.type)) >= 0
         ? String(fig.type) : '';
-      const arranged = shuffle ? shuffleOptions(options, answer) : { options: options, answer: answer };
+      const arranged = arrangeOptions(options, answer, q.why_wrong, shuffle);
       const qLevel = LEVELS.indexOf(String(q.level || '').toLowerCase()) >= 0 ? String(q.level).toLowerCase() : level;
       const out = {
         id: i + 1,
         q: String(q.q || '').trim(),
         options: arranged.options,
         answer: arranged.answer,
+        why_wrong: arranged.why_wrong,
         topic: String(q.topic || topics[0] || 'General').slice(0, 60),
         level: qLevel,
         explain: String(q.explain || '').trim(),
@@ -2209,15 +2229,16 @@ const server = http.createServer(async (req, res) => {
       const difficulty = ['easy', 'medium', 'hard'].indexOf(body.difficulty) >= 0 ? body.difficulty : 'medium';
       const level = LEVELS.indexOf(String(body.level || '').toLowerCase()) >= 0 ? String(body.level).toLowerCase() : difficulty;
       const topics = normTopics(body.topics);
-      const shuffle = body.shuffle_options === true;
+      const shuffle = body.shuffle_options !== false;
+      const avoid = Array.isArray(body.avoid) ? body.avoid.map((x) => String(x || '').trim().slice(0, 300)).filter(Boolean).slice(0, 40) : [];
       const started = Date.now();
-      const ck = cacheKey(combined, lang, count, level + '|' + (topics.join(',') || '-') + '|' + (shuffle ? 'shuffled' : 'plain'));
+      const ck = cacheKey(combined, lang, count, level + '|' + (topics.join(',') || '-') + '|' + (shuffle ? 'shuffled' : 'plain') + '|' + (avoid.join('~') || '-') + '|v2');
       const cachedHit = await cacheGet(ck);
       if (cachedHit) {
         return json(res, 200, Object.assign({}, cachedHit, { cached: true, ms: Date.now() - started }));
       }
       try {
-        let prompt = buildPrompt({ count: count, lang: lang, difficulty: level, hasFile: false, topics: topics });
+        let prompt = buildPrompt({ count: count, lang: lang, difficulty: level, hasFile: false, topics: topics, avoid: avoid });
         if (hasSheet) {
           prompt += '\n\nThe source contains a problem SHEET (and maybe a lecture). Base at least two thirds of the questions on the sheet: its problems, the ideas each problem tests, and the steps needed to solve them. Use the lecture only as background for those questions.';
         }
@@ -2230,13 +2251,14 @@ const server = http.createServer(async (req, res) => {
           const options = (item.options || []).slice(0, 4).map((o) => String(o).trim());
           let answer = Number(item.answer);
           if (!(answer >= 0 && answer < options.length)) answer = 0;
-          const arranged = shuffle ? shuffleOptions(options, answer) : { options: options, answer: answer };
+          const arranged = arrangeOptions(options, answer, item.why_wrong, shuffle);
           const qLevel = LEVELS.indexOf(String(item.level || '').toLowerCase()) >= 0 ? String(item.level).toLowerCase() : level;
           return {
             id: i + 1,
             q: String(item.q || '').trim(),
             options: arranged.options,
             answer: arranged.answer,
+            why_wrong: arranged.why_wrong,
             topic: String(item.topic || topics[0] || 'General').slice(0, 60),
             level: qLevel,
             explain: String(item.explain || '').trim(),
@@ -2282,7 +2304,8 @@ const server = http.createServer(async (req, res) => {
       const difficulty = ['easy', 'medium', 'hard'].indexOf(body.difficulty) >= 0 ? body.difficulty : 'medium';
       const level = LEVELS.indexOf(String(body.level || '').toLowerCase()) >= 0 ? String(body.level).toLowerCase() : difficulty;
       const topics = normTopics(body.topics);
-      const shuffle = body.shuffle_options === true;
+      const shuffle = body.shuffle_options !== false;
+      const avoid = Array.isArray(body.avoid) ? body.avoid.map((x) => String(x || '').trim().slice(0, 300)).filter(Boolean).slice(0, 40) : [];
 
       const parts = [];
       let hasFile = false;
@@ -2301,29 +2324,30 @@ const server = http.createServer(async (req, res) => {
       if (!hasFile && text.length < 40) {
         return json(res, 400, { ok: false, error: 'need_text_or_file' });
       }
-      parts.push({ text: buildPrompt({ count: count, lang: lang, difficulty: level, hasFile: hasFile, topics: topics }) });
+      parts.push({ text: buildPrompt({ count: count, lang: lang, difficulty: level, hasFile: hasFile, topics: topics, avoid: avoid }) });
       if (!hasFile) parts.push({ text: '--- SOURCE START ---\n' + text.slice(0, 300000) + '\n--- SOURCE END ---' });
 
       const started = Date.now();
-      const ck = cacheKey((hasFile ? 'FILE:' + String(body.file.base64).slice(0, 4000) : text), lang, count, level + '|' + (topics.join(',') || '-') + '|' + (shuffle ? 'shuffled' : 'plain'));
+      const ck = cacheKey((hasFile ? 'FILE:' + String(body.file.base64).slice(0, 4000) : text), lang, count, level + '|' + (topics.join(',') || '-') + '|' + (shuffle ? 'shuffled' : 'plain') + '|' + (avoid.join('~') || '-') + '|v2');
       const cachedHit = await cacheGet(ck);
       if (cachedHit) {
         return json(res, 200, Object.assign({}, cachedHit, { cached: true, ms: Date.now() - started }));
       }
       try {
-        const gen = await generateQuiz(buildPrompt({ count: count, lang: lang, difficulty: level, hasFile: false, topics: topics }), hasFile ? '' : text, parts);
+        const gen = await generateQuiz(buildPrompt({ count: count, lang: lang, difficulty: level, hasFile: false, topics: topics, avoid: avoid }), hasFile ? '' : text, parts);
         const result = gen.data;
         const questions = result.questions.slice(0, count).map((q, i) => {
           const options = (q.options || []).slice(0, 4).map((o) => String(o).trim());
           let answer = Number(q.answer);
           if (!(answer >= 0 && answer < options.length)) answer = 0;
-          const arranged = shuffle ? shuffleOptions(options, answer) : { options: options, answer: answer };
+          const arranged = arrangeOptions(options, answer, q.why_wrong, shuffle);
           const qLevel = LEVELS.indexOf(String(q.level || '').toLowerCase()) >= 0 ? String(q.level).toLowerCase() : level;
           return {
             id: i + 1,
             q: String(q.q || '').trim(),
             options: arranged.options,
             answer: arranged.answer,
+            why_wrong: arranged.why_wrong,
             topic: String(q.topic || topics[0] || 'General').slice(0, 60),
             level: qLevel,
             explain: String(q.explain || '').trim(),
@@ -2635,13 +2659,15 @@ const server = http.createServer(async (req, res) => {
             if (!noCap && sources.length > 1 && (perSource[skey] || 0) >= maxPerSource) continue;
             perSource[skey] = (perSource[skey] || 0) + 1;
             if (qkey) seen[qkey] = 1;
+            const arranged = arrangeOptions(options, answer, q.why_wrong, body.shuffle_options !== false);
             const fig = q.figure && typeof q.figure === 'object' ? q.figure : null;
             const figType = fig && ['axes', 'flow', 'cycle', 'tree', 'layers', 'labeled', 'table'].indexOf(String(fig.type)) >= 0 ? String(fig.type) : '';
             const item = {
               id: questions.length + 1,
               q: String(q.q).trim(),
-              options: options,
-              answer: answer,
+              options: arranged.options,
+              answer: arranged.answer,
+              why_wrong: arranged.why_wrong,
               topic: String(q.topic || srcName || 'General').slice(0, 60),
               level: ['easy', 'medium', 'hard'].indexOf(q.level) >= 0 ? q.level : level,
               source: srcName || (sources[0] && sources[0].name) || 'source 1',
