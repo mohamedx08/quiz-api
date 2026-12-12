@@ -482,6 +482,16 @@ async function callOpenAI(prompt, sourceText, modelOverride) {
 
 
 
+
+// The Mistake Detector reads handwritten working from a photo, with the same key and model as /api/ask.
+const VISION_PROMPT = 'You are looking at a photo of a student\'s handwritten working for a problem. '
+  + 'Read the writing. Then say: (1) the steps you can read, quoted briefly; '
+  + '(2) whether the final answer is right; (3) if it is wrong, classify the mistake as one of '
+  + 'wrong_law, sign_error, unit_error, arithmetic_error, and give one line of reason. '
+  + 'If you cannot read the handwriting, say unreadable and why. Answer in English.';
+const VISION_MIMES = ['image/jpeg', 'image/png', 'image/webp', 'image/heic', 'image/heif'];
+const VISION_MAX_BASE64 = 12 * 1024 * 1024;
+
 // ---------- the in-app chat ----------
 const ASK_SYSTEM = 'You are Study Time, a study helper inside a student app. Answer briefly and clearly, in the same language as the question. Use short paragraphs or a few bullets. Never invent facts; if you are unsure, say so.';
 
@@ -1757,7 +1767,7 @@ const server = http.createServer(async (req, res) => {
         fallback_model: OPENAI_API_KEY ? OPENAI_MODEL : null,
         key_configured: Boolean(GEMINI_API_KEY) || Boolean(OPENAI_API_KEY),
         database_configured: Boolean(DATABASE_URL),
-        usage: 'POST /api/quiz {text} or {file:{mime,base64}} + optional count, lang, difficulty; accounts: /api/auth/signup {email,password,username}, /api/auth/login, /api/auth/username, /api/users/search?q=, /api/friends, /api/messages; planner: POST /api/plan {tasks, free_days, classes, hours_per_day}, POST /api/plan/suggest {plan, preferences}; classes: GET/POST/DELETE /api/classes; grades: GET/POST/DELETE /api/grades; sheets: POST /api/quiz-sheet {text, questions, count}; analysis: POST /api/analysis; chat: POST /api/ask {question, history}',
+        usage: 'POST /api/quiz {text} or {file:{mime,base64}} + optional count, lang, difficulty; accounts: /api/auth/signup {email,password,username}, /api/auth/login, /api/auth/username, /api/users/search?q=, /api/friends, /api/messages; planner: POST /api/plan {tasks, free_days, classes, hours_per_day}, POST /api/plan/suggest {plan, preferences}; classes: GET/POST/DELETE /api/classes; grades: GET/POST/DELETE /api/grades; sheets: POST /api/quiz-sheet {text, questions, count}; analysis: POST /api/analysis; chat: POST /api/ask {question, history}; vision: POST /api/vision-probe {image_base64, mime, prompt}',
       });
     }
 
@@ -2052,6 +2062,87 @@ const server = http.createServer(async (req, res) => {
           error: busy ? 'busy' : (e.message || 'ask_failed'),
           detail: e.detail || undefined,
         });
+      }
+    }
+
+
+    // POST /api/vision-probe: read a photo of handwritten working and mark it
+    if (req.method === 'POST' && url.pathname === '/api/vision-probe') {
+      if (APP_KEY && req.headers['x-api-key'] !== APP_KEY) {
+        return json(res, 401, { ok: false, error: 'unauthorized' });
+      }
+      if (!GEMINI_API_KEY) {
+        return json(res, 503, { ok: false, error: 'server_missing_api_key', provider: PROVIDER });
+      }
+      const wait = askThrottle(req.socket && req.socket.remoteAddress);
+      if (wait) return json(res, 429, { ok: false, error: 'slow_down', retry_after_seconds: wait });
+      let body;
+      try {
+        body = JSON.parse((await readBody(req)) || '{}');
+      } catch (e) {
+        return json(res, 400, { ok: false, error: 'invalid_json' });
+      }
+      const img = typeof body.image_base64 === 'string' ? body.image_base64.trim() : '';
+      if (!img) return json(res, 400, { ok: false, error: 'need_image_base64' });
+      if (img.length > VISION_MAX_BASE64) {
+        return json(res, 413, { ok: false, error: 'image_too_large', max_base64: VISION_MAX_BASE64 });
+      }
+      const mime = String(body.mime || 'image/jpeg').toLowerCase();
+      if (VISION_MIMES.indexOf(mime) < 0) {
+        return json(res, 400, { ok: false, error: 'bad_mime', allowed: VISION_MIMES });
+      }
+      const prompt = (typeof body.prompt === 'string' && body.prompt.trim() ? body.prompt.trim() : VISION_PROMPT).slice(0, 4000);
+      const started = Date.now();
+      const ac = new AbortController();
+      const timer = setTimeout(() => ac.abort(), 45000);
+      try {
+        const r = await fetch('https://generativelanguage.googleapis.com/v1beta/models/'
+          + encodeURIComponent(MODEL) + ':generateContent', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-goog-api-key': GEMINI_API_KEY },
+          body: JSON.stringify({
+            contents: [{
+              role: 'user',
+              parts: [{ text: prompt }, { inline_data: { mime_type: mime, data: img } }],
+            }],
+            generationConfig: { temperature: 0.2, maxOutputTokens: 1024 },
+          }),
+          signal: ac.signal,
+        });
+        const raw = await r.text();
+        if (!r.ok) {
+          // hand the provider's own words back, so a quota or tier problem is visible, not guessed
+          return json(res, r.status, {
+            ok: false,
+            status: r.status,
+            error: 'provider_error',
+            provider_body: raw.slice(0, 2000),
+            model: MODEL,
+            ms: Date.now() - started,
+          });
+        }
+        const data = JSON.parse(raw);
+        const cand = (data.candidates || [])[0];
+        const text = cand && cand.content && cand.content.parts
+          ? cand.content.parts.map((x) => x.text || '').join('')
+          : '';
+        return json(res, 200, {
+          ok: true,
+          text: text,
+          model: MODEL,
+          provider: 'gemini',
+          ms: Date.now() - started,
+          finish_reason: (cand && cand.finishReason) || null,
+        });
+      } catch (e) {
+        const timedOut = e && (e.name === 'AbortError' || String(e.message || '').indexOf('aborted') >= 0);
+        return json(res, timedOut ? 504 : 502, {
+          ok: false,
+          error: timedOut ? 'timeout' : 'probe_failed',
+          detail: String((e && e.message) || e).slice(0, 300),
+        });
+      } finally {
+        clearTimeout(timer);
       }
     }
 
