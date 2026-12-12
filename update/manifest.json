@@ -1,6 +1,6 @@
 {
-  "versionCode": 52,
-  "versionName": "4.2",
+  "versionCode": 54,
+  "versionName": "4.4",
   "apkUrl": "https://github.com/mohamedx08/quiz-api/releases/latest/download/StudyTime.apk",
-  "notes": "What's new in 4.2\n- The week plan now starts with what is due soonest, and when two things are due the same day it goes by the lecture number, so Lecture 6 comes before 7 before 8.\n- Study blocks only land in hours you are actually free, and each block says what to do in it instead of just \"Study\".\n- The explanation now covers every point with an example, defines each term before using it, and ends each topic with the traps an exam would use."
+  "notes": "What's new in 4.4\n- After you answer, every wrong option now tells you why it is wrong, not just which one was right.\n- The week plan starts with what is due soonest and, within a day, by the lecture number, so Lecture 6 comes before 7 before 8.\n- Study blocks only land in hours you are actually free, and each block says what to do in it.\n- A day that only has classes no longer calls itself a free study day."
 }
