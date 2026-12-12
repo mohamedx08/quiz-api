@@ -1,6 +1,6 @@
 {
-  "versionCode": 50,
-  "versionName": "4.0",
+  "versionCode": 51,
+  "versionName": "4.1",
   "apkUrl": "https://github.com/mohamedx08/quiz-api/releases/latest/download/StudyTime.apk",
-  "notes": "Medicine tools for a medical subject: flashcards, pathway builder, compare and differentiate, clinical case training, anatomy explorer, histology image quiz. Anatomy Explorer: add a slide picture, tap a structure, type its name, then test yourself with the names hidden. Histology Image Quiz: add microscope pictures, tag what each one shows, and the quiz asks you with your own tags. The medicine tools work only from the lecture text on your phone. When the lecture does not cover something, they leave it out instead of making it up. The study lock now lets calls through from WhatsApp and Telegram, as well as the phone app. Pathway chains are real steps in order, and comparisons are real differences. Call handling under the lock has not been tried on a real phone yet, only in the test rig. If a call does not come through the way it should, tell me and I will fix it before you rely on the lock. The lock also clears on a reboot or a force stop of the app."
+  "notes": "What's new in 4.1\n- Read the lecture inside the session. Tap \"Read the lecture\" on the lock and your own PDF opens full screen: swipe for the next page, pinch to zoom, and Close takes you back to the session with the timer still running.\n- A lecture with no questions built yet now says so on the lock instead of showing 0 of 0."
 }
