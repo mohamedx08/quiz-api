@@ -1,6 +1,6 @@
 {
-  "versionCode": 56,
-  "versionName": "4.6",
+  "versionCode": 57,
+  "versionName": "4.7",
   "apkUrl": "https://github.com/mohamedx08/quiz-api/releases/latest/download/StudyTime.apk",
-  "notes": "Assignments and the plan now order by due date, then by lecture number, then by title."
+  "notes": "The plan now starts from the current time, and lectures of the same subject stay together."
 }
