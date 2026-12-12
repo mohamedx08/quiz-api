@@ -204,6 +204,77 @@ function buildCoverageSingle(textChars, questions, requestedCount, requestedTopi
   };
 }
 
+const WHY_STATS = { retries: 0, repaired: 0, gaps: 0 };
+
+const WHY_FIX_SCHEMA = {
+  type: 'object',
+  properties: {
+    fixes: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          id: { type: 'integer' },
+          why_wrong: { type: 'array', items: { type: 'string' } },
+        },
+        required: ['id', 'why_wrong'],
+      },
+    },
+  },
+  required: ['fixes'],
+};
+
+function whyGaps(q) {
+  const why = q.why_wrong || [];
+  const out = [];
+  q.options.forEach((o, i) => {
+    if (i === q.answer) return;
+    if (!String(why[i] || '').trim()) out.push(i);
+  });
+  return out;
+}
+
+// One extra call, only for the questions whose wrong options came back without a reason.
+// Whatever is still empty afterwards is left empty on purpose: a made-up line teaches nothing.
+async function repairWhyWrong(questions, sourceText) {
+  const broken = questions.filter((q) => whyGaps(q).length > 0);
+  if (!broken.length) return;
+  WHY_STATS.retries += 1;
+  const list = broken.map((q) => {
+    const miss = whyGaps(q);
+    return 'ID ' + q.id + '\nQuestion: ' + q.q + '\nOptions: '
+      + q.options.map((o, i) => '(' + i + ') ' + o).join(' | ')
+      + '\nCorrect option index: ' + q.answer
+      + '\nMissing reasons for options: ' + miss.join(', ');
+  }).join('\n\n');
+  const prompt = [
+    'Some multiple-choice questions are missing the reason a wrong option is wrong.',
+    'For each question below, write "why_wrong": one entry per option, in the same order as the options.',
+    'The correct option gets an empty string. Every wrong option gets one line naming the confusion that produces it and why it fails.',
+    'Use only facts from the source. Never write a generic line like "this option is incorrect": if you cannot say which confusion it is, leave that entry empty.',
+    '',
+    list,
+  ].join('\n');
+  try {
+    const gen = await generateQuiz(prompt, sourceText || '', [{ text: prompt }], WHY_FIX_SCHEMA);
+    const fixes = gen.data && Array.isArray(gen.data.fixes) ? gen.data.fixes : [];
+    fixes.forEach((fix) => {
+      const target = questions.find((q) => q.id === Number(fix.id));
+      if (!target || !Array.isArray(fix.why_wrong)) return;
+      const why = target.why_wrong || target.options.map(() => '');
+      target.options.forEach((o, i) => {
+        if (i === target.answer) { why[i] = ''; return; }
+        const next = String(fix.why_wrong[i] || '').trim();
+        if (next && !String(why[i] || '').trim()) { why[i] = next; WHY_STATS.repaired += 1; }
+      });
+      target.why_wrong = why;
+    });
+  } catch (e) {
+    // keep the empty entries rather than inventing text
+  }
+  questions.forEach((q) => { WHY_STATS.gaps += whyGaps(q).length; });
+}
+
 const RESPONSE_SCHEMA = {
   type: 'object',
   properties: {
@@ -1637,6 +1708,7 @@ async function handleQuizSheet(req, res) {
     if (!questions.length) {
       return json(res, 502, { ok: false, error: 'bad_shape' });
     }
+    await repairWhyWrong(questions, source);
     return json(res, 200, {
       ok: true,
       count: questions.length,
@@ -2094,6 +2166,7 @@ const server = http.createServer(async (req, res) => {
         fallback_model: OPENAI_API_KEY ? OPENAI_MODEL : null,
         key_configured: Boolean(GEMINI_API_KEY) || Boolean(OPENAI_API_KEY),
         database_configured: Boolean(DATABASE_URL),
+        why_wrong: WHY_STATS,
         usage: 'POST /api/quiz {text} or {file:{mime,base64}} + optional count, lang, difficulty, level, topics, shuffle_options (every question carries topic + level, and the reply carries coverage); accounts: /api/auth/signup {email,password,username}, /api/auth/login, /api/auth/username, /api/users/search?q=, /api/friends, /api/messages; planner: POST /api/plan {tasks, free_days, classes, hours_per_day}, POST /api/plan/suggest {plan, preferences}; classes: GET/POST/DELETE /api/classes; grades: GET/POST/DELETE /api/grades; sheets: POST /api/quiz-sheet {text, questions, count}; analysis: POST /api/analysis; chat: POST /api/ask {question, history}; vision: POST /api/vision-probe {image_base64, mime, prompt}; exam: POST /api/exam-paper {sources, count, minutes, lang, level, coverage_only}',
       });
     }
@@ -2264,6 +2337,7 @@ const server = http.createServer(async (req, res) => {
             explain: String(item.explain || '').trim(),
           };
         });
+        await repairWhyWrong(questions, combined);
         const payload = {
           ok: true,
           title: result.title || body.title || 'Quiz',
@@ -2353,6 +2427,7 @@ const server = http.createServer(async (req, res) => {
             explain: String(q.explain || '').trim(),
           };
         });
+        await repairWhyWrong(questions, hasFile ? '' : text);
         const payload = {
           ok: true,
           title: result.title || body.title || 'Quiz',
@@ -2705,6 +2780,7 @@ const server = http.createServer(async (req, res) => {
         if (!questions.length) {
           return json(res, 502, { ok: false, error: 'bad_shape', message: 'the model did not return usable questions' });
         }
+        await repairWhyWrong(questions, joined);
         const coverage = buildCoverage(sources, questions, count, requestedTopics);
         return json(res, 200, {
           ok: true,
