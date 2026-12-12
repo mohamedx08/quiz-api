@@ -484,11 +484,17 @@ async function callOpenAI(prompt, sourceText, modelOverride) {
 
 
 // The Mistake Detector reads handwritten working from a photo, with the same key and model as /api/ask.
+const VISION_MISTAKES = ['wrong_formula', 'wrong_substitution', 'sign_error', 'unit_error', 'arithmetic_error', 'none'];
 const VISION_PROMPT = 'You are looking at a photo of a student\'s handwritten working for a problem. '
-  + 'Read the writing. Then say: (1) the steps you can read, quoted briefly; '
-  + '(2) whether the final answer is right; (3) if it is wrong, classify the mistake as one of '
-  + 'wrong_law, sign_error, unit_error, arithmetic_error, and give one line of reason. '
-  + 'If you cannot read the handwriting, say unreadable and why. Answer in English.';
+  + 'Read the writing, then answer in exactly this shape, nothing else:\n'
+  + 'STEPS: the steps you can read, quoted briefly, one per line\n'
+  + 'VERDICT: right | wrong | unreadable\n'
+  + 'MISTAKE: one of wrong_formula, wrong_substitution, sign_error, unit_error, arithmetic_error, none\n'
+  + 'WHY: one short line\n'
+  + 'Rules: rounding differences under 1% are NOT mistakes, and a rounded intermediate value is correct working. '
+  + 'A student who writes 0.327 instead of 0.3268 is not wrong. Only flag a real error: wrong formula, wrong substitution, '
+  + 'wrong arithmetic, wrong sign, wrong unit, or a step that does not follow. If the handwriting cannot be read, '
+  + 'set VERDICT: unreadable and explain briefly in WHY. Answer in English.';
 const VISION_MIMES = ['image/jpeg', 'image/png', 'image/webp', 'image/heic', 'image/heif'];
 const VISION_MAX_BASE64 = 12 * 1024 * 1024;
 
@@ -2126,9 +2132,15 @@ const server = http.createServer(async (req, res) => {
         const text = cand && cand.content && cand.content.parts
           ? cand.content.parts.map((x) => x.text || '').join('')
           : '';
+        const verdictLine = (text.match(/^\s*VERDICT:\s*(right|wrong|unreadable)/im) || [])[1] || null;
+        const mistakeRaw = (text.match(/^\s*MISTAKE:\s*([a-z_]+)/im) || [])[1] || null;
+        const mistake = mistakeRaw && VISION_MISTAKES.indexOf(mistakeRaw) >= 0 ? mistakeRaw : null;
         return json(res, 200, {
           ok: true,
           text: text,
+          verdict: verdictLine ? verdictLine.toLowerCase() : null,
+          mistake: mistake,
+          mistake_vocabulary: VISION_MISTAKES,
           model: MODEL,
           provider: 'gemini',
           ms: Date.now() - started,
