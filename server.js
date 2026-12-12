@@ -80,7 +80,7 @@ function readBody(req) {
   });
 }
 
-function buildPrompt({ count, lang, difficulty, hasFile }) {
+function buildPrompt({ count, lang, difficulty, hasFile, topics }) {
   const langLine =
     lang === 'en'
       ? 'Write every question, option and explanation in English.'
@@ -107,8 +107,83 @@ function buildPrompt({ count, lang, difficulty, hasFile }) {
     '- Keep each question self-contained and unambiguous.',
     '- Add a short explanation (1-2 sentences) saying why the answer is right.',
     '- Do not invent material that is not in the source.',
+  ].concat(topicLevelRules(topics)).concat([
     langLine,
-  ].join('\n');
+  ]).join('\n');
+}
+
+const LEVELS = ['easy', 'medium', 'hard'];
+
+function normTopics(raw) {
+  const list = Array.isArray(raw) ? raw : (typeof raw === 'string' ? raw.split(',') : []);
+  const out = [];
+  list.forEach((t) => {
+    const str = String(t || '').trim().slice(0, 60);
+    if (str && out.indexOf(str) < 0) out.push(str);
+  });
+  return out.slice(0, 12);
+}
+
+function shuffleOptions(options, answer) {
+  const idx = options.map((o, i) => i);
+  for (let i = idx.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    const t = idx[i];
+    idx[i] = idx[j];
+    idx[j] = t;
+  }
+  const pos = idx.indexOf(answer);
+  return { options: idx.map((i) => options[i]), answer: pos < 0 ? 0 : pos };
+}
+
+function topicLevelRules(topics) {
+  const rules = [
+    '- Every question carries "topic" (2-4 words naming the section or concept it tests, taken from the source, for example "Moments" or "Friction") and "level" (easy, medium or hard).',
+  ];
+  if (topics && topics.length) {
+    rules.push('- The quiz must cover these topics: ' + topics.join(', ') + '. Write at least one question on each of them, and do not add a topic outside this list.');
+  }
+  return rules;
+}
+
+function buildCoverageSingle(textChars, questions, requestedCount, requestedTopics) {
+  const byKey = new Map();
+  const add = (name) => {
+    const display = String(name || '').trim().slice(0, 60);
+    if (!display) return null;
+    const key = display.toLowerCase();
+    if (!byKey.has(key)) byKey.set(key, { topic: display, asked: 0 });
+    return byKey.get(key);
+  };
+  (Array.isArray(requestedTopics) ? requestedTopics : []).forEach(add);
+  questions.forEach((q) => {
+    const entry = add((q && q.topic) || 'General');
+    if (entry) entry.asked += 1;
+  });
+  const chars = Math.max(0, Number(textChars) || 0);
+  const topics = Array.from(byKey.values()).map((t) => ({
+    topic: t.topic,
+    asked: t.asked,
+    material_chars: chars,
+    thin: chars > 0 && chars < Math.max(1, t.asked) * 600,
+  }));
+  const notes = [];
+  if (!chars) notes.push('The source was sent as a file, so per-topic material size is not measured.');
+  topics.forEach((t) => {
+    if (chars > 0 && t.asked === 0) notes.push('No question was written on "' + t.topic + '".');
+    else if (t.thin) notes.push('"' + t.topic + '" had only ' + t.material_chars + ' characters of material for ' + t.asked + ' question(s).');
+  });
+  const returned = questions.length;
+  if (returned < requestedCount) {
+    notes.push('Asked for ' + requestedCount + ' questions and wrote ' + returned + '; the source did not support more without inventing material.');
+  }
+  return {
+    topics: topics,
+    missing: topics.filter((t) => t.asked === 0).map((t) => t.topic),
+    requested: requestedCount,
+    returned: returned,
+    notes: notes,
+  };
 }
 
 const RESPONSE_SCHEMA = {
@@ -124,8 +199,10 @@ const RESPONSE_SCHEMA = {
           options: { type: 'array', items: { type: 'string' } },
           answer: { type: 'integer' },
           explain: { type: 'string' },
+          topic: { type: 'string' },
+          level: { type: 'string', enum: ['easy', 'medium', 'hard'] },
         },
-        required: ['q', 'options', 'answer', 'explain'],
+        required: ['q', 'options', 'answer', 'explain', 'topic', 'level'],
       },
     },
   },
@@ -146,6 +223,8 @@ const SHEET_SCHEMA = {
           options: { type: 'array', items: { type: 'string' } },
           answer: { type: 'integer' },
           explain: { type: 'string' },
+          topic: { type: 'string' },
+          level: { type: 'string', enum: ['easy', 'medium', 'hard'] },
           source: { type: 'string', enum: ['sheet', 'ai'] },
           figure: {
             type: 'object',
@@ -156,7 +235,7 @@ const SHEET_SCHEMA = {
             },
           },
         },
-        required: ['q', 'options', 'answer', 'explain', 'source'],
+        required: ['q', 'options', 'answer', 'explain', 'topic', 'level', 'source'],
       },
     },
   },
@@ -1471,6 +1550,9 @@ async function handleQuizSheet(req, res) {
   }
   const extra = Math.min(Math.max(parseInt(body.count, 10) || 4, 0), 20);
   const lang = body.lang === 'en' ? 'en' : body.lang === 'ar' ? 'ar' : 'auto';
+  const level = LEVELS.indexOf(String(body.level || '').toLowerCase()) >= 0 ? String(body.level).toLowerCase() : 'medium';
+  const topics = normTopics(body.topics);
+  const shuffle = body.shuffle_options === true;
   const langLine = lang === 'en'
     ? 'Write in English.'
     : lang === 'ar'
@@ -1489,10 +1571,11 @@ async function handleQuizSheet(req, res) {
     'Use "axes" for a chart, "flow" for steps in order, "cycle" for something that repeats,',
     '"tree" for a classification, "layers" for levels, "labeled" for a labelled structure, "table" for values.',
     'Never add a figure to a question that does not need one, and never describe an image you cannot draw this way.',
+  ].concat(topicLevelRules(topics)).concat([
     '',
     'SHEET QUESTIONS:',
     sheet.map((q, i) => (i + 1) + '. ' + q).join('\n'),
-  ].join('\n');
+  ]).join('\n');
 
   const started = Date.now();
   try {
@@ -1510,11 +1593,15 @@ async function handleQuizSheet(req, res) {
       const fig = q.figure && typeof q.figure === 'object' ? q.figure : null;
       const type = fig && ['axes', 'flow', 'cycle', 'tree', 'layers', 'labeled', 'table'].indexOf(String(fig.type)) >= 0
         ? String(fig.type) : '';
+      const arranged = shuffle ? shuffleOptions(options, answer) : { options: options, answer: answer };
+      const qLevel = LEVELS.indexOf(String(q.level || '').toLowerCase()) >= 0 ? String(q.level).toLowerCase() : level;
       const out = {
         id: i + 1,
         q: String(q.q || '').trim(),
-        options: options,
-        answer: answer,
+        options: arranged.options,
+        answer: arranged.answer,
+        topic: String(q.topic || topics[0] || 'General').slice(0, 60),
+        level: qLevel,
         explain: String(q.explain || '').trim(),
         source: q.source === 'sheet' ? 'sheet' : 'ai',
       };
@@ -1536,6 +1623,7 @@ async function handleQuizSheet(req, res) {
       model: gen.via === 'gemini' ? MODEL : OPENAI_MODEL,
       provider: gen.via,
       ms: Date.now() - started,
+      coverage: buildCoverageSingle(source.length, questions, sheet.length + extra, topics),
       questions: questions,
     });
   } catch (e) {
@@ -1986,7 +2074,7 @@ const server = http.createServer(async (req, res) => {
         fallback_model: OPENAI_API_KEY ? OPENAI_MODEL : null,
         key_configured: Boolean(GEMINI_API_KEY) || Boolean(OPENAI_API_KEY),
         database_configured: Boolean(DATABASE_URL),
-        usage: 'POST /api/quiz {text} or {file:{mime,base64}} + optional count, lang, difficulty; accounts: /api/auth/signup {email,password,username}, /api/auth/login, /api/auth/username, /api/users/search?q=, /api/friends, /api/messages; planner: POST /api/plan {tasks, free_days, classes, hours_per_day}, POST /api/plan/suggest {plan, preferences}; classes: GET/POST/DELETE /api/classes; grades: GET/POST/DELETE /api/grades; sheets: POST /api/quiz-sheet {text, questions, count}; analysis: POST /api/analysis; chat: POST /api/ask {question, history}; vision: POST /api/vision-probe {image_base64, mime, prompt}; exam: POST /api/exam-paper {sources, count, minutes, lang, level, coverage_only}',
+        usage: 'POST /api/quiz {text} or {file:{mime,base64}} + optional count, lang, difficulty, level, topics, shuffle_options (every question carries topic + level, and the reply carries coverage); accounts: /api/auth/signup {email,password,username}, /api/auth/login, /api/auth/username, /api/users/search?q=, /api/friends, /api/messages; planner: POST /api/plan {tasks, free_days, classes, hours_per_day}, POST /api/plan/suggest {plan, preferences}; classes: GET/POST/DELETE /api/classes; grades: GET/POST/DELETE /api/grades; sheets: POST /api/quiz-sheet {text, questions, count}; analysis: POST /api/analysis; chat: POST /api/ask {question, history}; vision: POST /api/vision-probe {image_base64, mime, prompt}; exam: POST /api/exam-paper {sources, count, minutes, lang, level, coverage_only}',
       });
     }
 
@@ -2119,14 +2207,17 @@ const server = http.createServer(async (req, res) => {
       const count = Math.min(Math.max(parseInt(body.count, 10) || 10, 1), 30);
       const lang = body.lang === 'en' ? 'en' : body.lang === 'ar' ? 'ar' : 'auto';
       const difficulty = ['easy', 'medium', 'hard'].indexOf(body.difficulty) >= 0 ? body.difficulty : 'medium';
+      const level = LEVELS.indexOf(String(body.level || '').toLowerCase()) >= 0 ? String(body.level).toLowerCase() : difficulty;
+      const topics = normTopics(body.topics);
+      const shuffle = body.shuffle_options === true;
       const started = Date.now();
-      const ck = cacheKey(combined, lang, count, difficulty);
+      const ck = cacheKey(combined, lang, count, level + '|' + (topics.join(',') || '-') + '|' + (shuffle ? 'shuffled' : 'plain'));
       const cachedHit = await cacheGet(ck);
       if (cachedHit) {
         return json(res, 200, Object.assign({}, cachedHit, { cached: true, ms: Date.now() - started }));
       }
       try {
-        let prompt = buildPrompt({ count: count, lang: lang, difficulty: difficulty, hasFile: false });
+        let prompt = buildPrompt({ count: count, lang: lang, difficulty: level, hasFile: false, topics: topics });
         if (hasSheet) {
           prompt += '\n\nThe source contains a problem SHEET (and maybe a lecture). Base at least two thirds of the questions on the sheet: its problems, the ideas each problem tests, and the steps needed to solve them. Use the lecture only as background for those questions.';
         }
@@ -2135,13 +2226,22 @@ const server = http.createServer(async (req, res) => {
         }
         const gen = await generateQuiz(prompt, combined, [{ text: prompt }, { text: '--- SOURCE START ---\n' + combined.slice(0, 300000) + '\n--- SOURCE END ---' }]);
         const result = gen.data;
-        const questions = result.questions.slice(0, count).map((item, i) => ({
-          id: i + 1,
-          q: String(item.q || '').trim(),
-          options: (item.options || []).slice(0, 4).map((o) => String(o).trim()),
-          answer: Number(item.answer),
-          explain: String(item.explain || '').trim(),
-        }));
+        const questions = result.questions.slice(0, count).map((item, i) => {
+          const options = (item.options || []).slice(0, 4).map((o) => String(o).trim());
+          let answer = Number(item.answer);
+          if (!(answer >= 0 && answer < options.length)) answer = 0;
+          const arranged = shuffle ? shuffleOptions(options, answer) : { options: options, answer: answer };
+          const qLevel = LEVELS.indexOf(String(item.level || '').toLowerCase()) >= 0 ? String(item.level).toLowerCase() : level;
+          return {
+            id: i + 1,
+            q: String(item.q || '').trim(),
+            options: arranged.options,
+            answer: arranged.answer,
+            topic: String(item.topic || topics[0] || 'General').slice(0, 60),
+            level: qLevel,
+            explain: String(item.explain || '').trim(),
+          };
+        });
         const payload = {
           ok: true,
           title: result.title || body.title || 'Quiz',
@@ -2153,6 +2253,7 @@ const server = http.createServer(async (req, res) => {
           files: sources.map((s) => ({ kind: s.kind, name: s.name, chars: s.chars })),
           skipped: skipped,
           text: combined.slice(0, 200000),
+          coverage: buildCoverageSingle(combined.length, questions, count, topics),
           questions: questions,
         };
         await cacheSet(ck, payload);
@@ -2179,6 +2280,9 @@ const server = http.createServer(async (req, res) => {
       const count = Math.min(Math.max(parseInt(body.count, 10) || 10, 1), 30);
       const lang = body.lang === 'en' ? 'en' : body.lang === 'ar' ? 'ar' : 'auto';
       const difficulty = ['easy', 'medium', 'hard'].indexOf(body.difficulty) >= 0 ? body.difficulty : 'medium';
+      const level = LEVELS.indexOf(String(body.level || '').toLowerCase()) >= 0 ? String(body.level).toLowerCase() : difficulty;
+      const topics = normTopics(body.topics);
+      const shuffle = body.shuffle_options === true;
 
       const parts = [];
       let hasFile = false;
@@ -2197,25 +2301,34 @@ const server = http.createServer(async (req, res) => {
       if (!hasFile && text.length < 40) {
         return json(res, 400, { ok: false, error: 'need_text_or_file' });
       }
-      parts.push({ text: buildPrompt({ count: count, lang: lang, difficulty: difficulty, hasFile: hasFile }) });
+      parts.push({ text: buildPrompt({ count: count, lang: lang, difficulty: level, hasFile: hasFile, topics: topics }) });
       if (!hasFile) parts.push({ text: '--- SOURCE START ---\n' + text.slice(0, 300000) + '\n--- SOURCE END ---' });
 
       const started = Date.now();
-      const ck = cacheKey((hasFile ? 'FILE:' + String(body.file.base64).slice(0, 4000) : text), lang, count, difficulty);
+      const ck = cacheKey((hasFile ? 'FILE:' + String(body.file.base64).slice(0, 4000) : text), lang, count, level + '|' + (topics.join(',') || '-') + '|' + (shuffle ? 'shuffled' : 'plain'));
       const cachedHit = await cacheGet(ck);
       if (cachedHit) {
         return json(res, 200, Object.assign({}, cachedHit, { cached: true, ms: Date.now() - started }));
       }
       try {
-        const gen = await generateQuiz(buildPrompt({ count: count, lang: lang, difficulty: difficulty, hasFile: false }), hasFile ? '' : text, parts);
+        const gen = await generateQuiz(buildPrompt({ count: count, lang: lang, difficulty: level, hasFile: false, topics: topics }), hasFile ? '' : text, parts);
         const result = gen.data;
-        const questions = result.questions.slice(0, count).map((q, i) => ({
-          id: i + 1,
-          q: String(q.q || '').trim(),
-          options: (q.options || []).slice(0, 4).map((o) => String(o).trim()),
-          answer: Number(q.answer),
-          explain: String(q.explain || '').trim(),
-        }));
+        const questions = result.questions.slice(0, count).map((q, i) => {
+          const options = (q.options || []).slice(0, 4).map((o) => String(o).trim());
+          let answer = Number(q.answer);
+          if (!(answer >= 0 && answer < options.length)) answer = 0;
+          const arranged = shuffle ? shuffleOptions(options, answer) : { options: options, answer: answer };
+          const qLevel = LEVELS.indexOf(String(q.level || '').toLowerCase()) >= 0 ? String(q.level).toLowerCase() : level;
+          return {
+            id: i + 1,
+            q: String(q.q || '').trim(),
+            options: arranged.options,
+            answer: arranged.answer,
+            topic: String(q.topic || topics[0] || 'General').slice(0, 60),
+            level: qLevel,
+            explain: String(q.explain || '').trim(),
+          };
+        });
         const payload = {
           ok: true,
           title: result.title || body.title || 'Quiz',
@@ -2223,6 +2336,7 @@ const server = http.createServer(async (req, res) => {
           model: gen.via === 'gemini' ? MODEL : OPENAI_MODEL,
           provider: gen.via,
           ms: Date.now() - started,
+          coverage: buildCoverageSingle(hasFile ? 0 : text.length, questions, count, topics),
           questions: questions,
         };
         await cacheSet(ck, payload);
