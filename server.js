@@ -2504,7 +2504,7 @@ const server = http.createServer(async (req, res) => {
         let calls = 0;
         let title = '';
         let via = '';
-        const absorb = (data) => {
+        const absorb = (data, noCap) => {
           if (!data) return;
           if (!title && data.title) title = String(data.title);
           const raw = Array.isArray(data.questions) ? data.questions : [];
@@ -2518,7 +2518,7 @@ const server = http.createServer(async (req, res) => {
             if (!(answer >= 0 && answer < options.length)) answer = 0;
             const srcName = String(q.source || '').slice(0, 120);
             const skey = srcName.toLowerCase();
-            if (sources.length > 1 && (perSource[skey] || 0) >= maxPerSource) continue;
+            if (!noCap && sources.length > 1 && (perSource[skey] || 0) >= maxPerSource) continue;
             perSource[skey] = (perSource[skey] || 0) + 1;
             if (qkey) seen[qkey] = 1;
             const fig = q.figure && typeof q.figure === 'object' ? q.figure : null;
@@ -2557,7 +2557,7 @@ const server = http.createServer(async (req, res) => {
             const gen2 = await generateQuiz(ask, joined, [{ text: ask }], EXAM_SCHEMA);
             calls++;
             via = gen2.via || via;
-            absorb(gen2.data);
+            absorb(gen2.data, true);
           } catch (e2) {
             if (!questions.length) throw e2;
           }
