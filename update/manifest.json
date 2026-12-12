@@ -1,6 +1,6 @@
 {
-  "versionCode": 51,
-  "versionName": "4.1",
+  "versionCode": 52,
+  "versionName": "4.2",
   "apkUrl": "https://github.com/mohamedx08/quiz-api/releases/latest/download/StudyTime.apk",
-  "notes": "What's new in 4.1\n- Read the lecture inside the session. Tap \"Read the lecture\" on the lock and your own PDF opens full screen: swipe for the next page, pinch to zoom, and Close takes you back to the session with the timer still running.\n- A lecture with no questions built yet now says so on the lock instead of showing 0 of 0."
+  "notes": "What's new in 4.2\n- The week plan now starts with what is due soonest, and when two things are due the same day it goes by the lecture number, so Lecture 6 comes before 7 before 8.\n- Study blocks only land in hours you are actually free, and each block says what to do in it instead of just \"Study\".\n- The explanation now covers every point with an example, defines each term before using it, and ends each topic with the traps an exam would use."
 }
