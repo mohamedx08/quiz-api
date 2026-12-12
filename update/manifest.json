@@ -1,6 +1,6 @@
 {
-  "versionCode": 54,
-  "versionName": "4.4",
+  "versionCode": 56,
+  "versionName": "4.6",
   "apkUrl": "https://github.com/mohamedx08/quiz-api/releases/latest/download/StudyTime.apk",
-  "notes": "What's new in 4.4\n- After you answer, every wrong option now tells you why it is wrong, not just which one was right.\n- The week plan starts with what is due soonest and, within a day, by the lecture number, so Lecture 6 comes before 7 before 8.\n- Study blocks only land in hours you are actually free, and each block says what to do in it.\n- A day that only has classes no longer calls itself a free study day."
+  "notes": "Assignments and the plan now order by due date, then by lecture number, then by title."
 }
